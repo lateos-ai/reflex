@@ -183,6 +183,19 @@ pub fn parse_model_config(
         .and_then(GgufValue::as_str)
         .unwrap_or("");
 
+    // Gemma 1/2/3 have their own layer, norm and embedding-scale conventions.
+    // Without this check a `gemma3` file would fall through to the generic
+    // dense path and could load and run with the wrong math instead of saying
+    // why; only Gemma 4 (`gemma4`) has a dedicated loader.
+    if matches!(architecture, "gemma" | "gemma2" | "gemma3") {
+        return Err(crate::reflex_err!(
+            UnsupportedArchitecture,
+            "'{architecture}' is not supported: only Gemma 4 ('gemma4') has a loader in this \
+             engine; the earlier Gemma generation's architecture-specific norm, embedding-scale \
+             and attention conventions are not implemented"
+        ));
+    }
+
     // `kolibri1` reports a nonzero `expert_count`, so without this check it
     // would be accepted as a generic MoE model and run with the wrong router,
     // no sandwich norms and RoPE on every layer -- wrong output, no crash.
