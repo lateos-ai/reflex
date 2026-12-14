@@ -12,6 +12,9 @@ Contents: [Subcommands](#subcommands) · [Build features](#build-features) ·
 [Error categories](#error-categories) · [Host-side building blocks](#host-side-building-blocks) ·
 [`reflex model-info`](#reflex-model-info) · [Docker](#docker) · [Runpod](#runpod) ·
 [Kubernetes](#kubernetes)
+[KV prefix snapshots](#kv-prefix-snapshots) | [Regex-constrained output](#regex-constrained-output) |
+[Attestations and audit logs](#attestations-and-audit-logs) | [Python bindings](#python-bindings) |
+[Preflight and doctor --model](#preflight-and-doctor---model)
 
 ## Subcommands
 
@@ -20,7 +23,8 @@ tokens), `system1` (single-pass, non-autoregressive candidate scoring — the "S
 decision-loop path), `embed` (embed one text with an embedding model, see
 [Embeddings](#embeddings)), `smoke` (the AOT-pipeline check above), `bench` (warm-latency
 microbenchmark), `check` (byte-exact-vs-reference correctness check, CI-scriptable),
-`doctor` (GPU/CUDA health report), `model-info` (a GGUF's license, source and sha256,
+`doctor` (GPU/CUDA health report; `--model <gguf>` adds host-only file checks, see
+[Preflight and doctor --model](#preflight-and-doctor---model)), `model-info` (a GGUF's license, source and sha256,
 no GPU; see [`reflex model-info`](#reflex-model-info)) and `stdio`/`uds` (local
 JSON-line IPC, both need `--features ipc`). Run `reflex
 <subcommand>` with no further arguments to see that subcommand's own usage. For real
@@ -47,9 +51,14 @@ feature matrix*, not a release build — see the table for what it drags in.
 | `json-output` | `--json` on `generate`/`system1`/`bench`/`smoke`/`check`/`doctor`/`model-info` | none |
 | `download` | `--model <org/repo:file.gguf>` / `--quickstart` (HF downloader via `hf-hub`) | `libssl-dev` + `pkg-config` on Linux (**not** Windows/macOS, where `hf-hub` uses a different TLS backend) |
 | `nvml` | `reflex` energy instrumentation and the `reflex-energy` whole-process meter (dlopen'd `libnvidia-ml`, never linked) | none |
+| `attestation` | `--signing-key`/`--attestation-out`/`--audit-log` on `generate`/`system1` (Ed25519 over a canonical record, via `ring`) | a C toolchain for `ring`'s assembly (no OpenSSL) |
 
-The host-dependency story in one line: **only `download` (on Linux) ever needs
-anything the core build doesn't**, and it is off by default. On Ubuntu/Debian:
+The sidecar has its own matching `attestation` feature, off by default, gated by
+`REFLEX_ATTESTATION_KEY` + `REFLEX_AUDIT_LOG` at runtime.
+
+The host-dependency story in one line: **only `download` (on Linux) and
+`attestation` (a C toolchain) ever need anything the core build doesn't**, and both
+are off by default. On Ubuntu/Debian:
 
 ```
 sudo apt-get install -y libssl-dev pkg-config
@@ -489,6 +498,86 @@ Gemma 4 and Granite 4.0-H have no cache format and return `unsupported_architect
 Design and measurements: [design/agent-relay.md](design/agent-relay.md), "Faster cache
 files (phase F)".
 
+## KV prefix snapshots
+
+A snapshot is one self-describing file holding a prompt's KV state plus the facts needed
+to refuse it on the wrong model. It is the caller-managed form of the same prefix cache
+the warm IPC path may pin: the engine writes only the path it is given and never keeps,
+names or indexes the file.
+
+```
+reflex generate model.gguf "You are a careful assistant." --save-state prefix.rflxsn --max-tokens 1
+reflex generate model.gguf "Summarize the document." --load-state prefix.rflxsn --max-tokens 64
+```
+
+- `--save-state <file>` captures the state after the prompt. It requires
+  `--max-tokens 1` (there is nothing to generate) and cannot be combined with
+  `--load-state`, `--export-kv` or `--json-schema`/`--regex`. `--state-dtype f16`
+  stores an f16 payload; the default is f32.
+- `--load-state <file>` treats the positional prompt as the **continuation** after the
+  saved prefix, and cannot be combined with `--import-kv`.
+- `system1` accepts the same two flags; `--save-state` pins the prompt state and then
+  still evaluates the candidates.
+- The file records the GGUF SHA-256, architecture kind, weight dtype, exact prompt token
+  ids and a payload length. Loading verifies all of them and rejects a mismatch as
+  `kv_cache` (or `invalid_input` for a malformed header) before any prompt work.
+- C FFI: `reflex_save_state(handle, prompt, path)` and
+  `reflex_load_state(handle, path)` (see `include/reflex_engine.h`). The Python wrapper
+  exposes both as `Model.save_state`/`Model.load_state`.
+- The embedded payload is the same `CSKV` layout as [KV cache files](#kv-cache-files);
+  the snapshot header is a versioned wrapper around it.
+
+## Regex-constrained output
+
+`--regex <pattern>` (CLI; IPC field `"regex"`) constrains generation
+to text that is a **full match** of an ECMAScript-like subset, evaluated on tokenizer
+text bytes. It is mutually exclusive with `--json-schema`, and both are opt-in; an
+unconstrained run is byte-identical to before.
+
+```
+reflex generate model.gguf "Reply with a date:" --regex '\d{4}-\d{2}-\d{2}'
+reflex system1 model.gguf "Sentiment:" --candidate '{"label":"positive"}' \
+  --candidate '{"label":"negative"}' --regex '\{.*\}'
+```
+
+Supported: literals (including UTF-8), `.`, character classes/ranges/negation,
+`\d \D \w \W \s \S \n \r \t \f \v \0 \\ \xHH \uXXXX`, groups `(?:...)`, alternation,
+`* + ? {m} {m,} {m,n}` (bound 1000), and `^`/`$` as accepted no-ops. Rejected with
+`invalid_input`: backreferences, lookaround, `\b`, a nullable repeated body, a reversed
+range, and non-ASCII characters inside a class.
+
+The constraint does not force the shortest match: once the prefix is accepting, EOS is
+allowed but another token may continue, so a permissive pattern can run to
+`max_tokens`. Candidates in `system1`/IPC are filtered with the same matcher; a
+constrained request whose candidate list becomes empty fails with `invalid_input`.
+
+## Attestations and audit logs
+
+`--signing-key <pkcs8-der>` signs a one-line JSON attestation of a completed call. The
+feature is off in the default build; compile with `--features attestation` (this adds
+`ring`, which needs a C toolchain but not OpenSSL).
+
+```
+openssl genpkey -algorithm ed25519 | openssl pkcs8 -topk8 -nocrypt -outform DER > key.der
+reflex generate model.gguf "hi" --signing-key key.der \
+  --attestation-out att.json --audit-log runs.jsonl
+```
+
+- The record binds `kind` (`generate`/`system1`), the model GGUF SHA-256, the prompt
+  SHA-256, the generated token ids, the output-text SHA-256, a Unix timestamp, and the
+  key id (SHA-256 of the public key). The Ed25519 signature covers a fixed-field-order
+  canonical byte string ending at the unsigned object's closing brace, so a verifier
+  needs no JSON canonicalization library.
+- `--attestation-out` replaces the file with this record; `--audit-log` appends it.
+  Neither flag does anything without `--signing-key`. With a key but no output path the
+  record is printed as `REFLEX_ATTESTATION <json>`.
+- `reflex_engine::attestation::verify(record, public_key)` checks a record in Rust;
+  the format is also straightforward from Python/Go/C with any Ed25519 library.
+- The OpenAI sidecar has a matching optional `attestation` feature. Set
+  `REFLEX_ATTESTATION_KEY` (PKCS#8 DER) and optionally `REFLEX_AUDIT_LOG`; each
+  completed chat/classify/embedding/systemone request appends a signed line (stderr
+  when no log path is set). Off by default, with no crypto in the default sidecar build.
+
 ## Error categories
 
 Every engine error carries a stable category alongside its message, so callers can branch
@@ -545,6 +634,50 @@ are only appended.
 None of these care how kernels get compiled — they're pure host-side GGUF/tokenizer
 logic. There is deliberately no NVRTC runtime-compile-and-load path anywhere in this
 codebase — that's the thing this project's AOT design replaces, not reuses.
+
+## Preflight and `doctor --model`
+
+`generate`, `system1`, `bench`, `check`, `embed`, `stdio`/`uds` and the C FFI call a
+host-only preflight after `GgufFile::open` and **before** `cudaDeviceNew`/any kernel
+load: it rejects an unknown quantization type, an unsupported architecture/feature
+(MTP heads, MoE Granite, non-mean pooling, ...) and missing required metadata using the
+same messages a real load would produce. No mmap beyond the header parse and no CUDA
+context are involved, so a bad file fails in milliseconds instead of after a cold CUDA
+init. The check is `reflex_engine::preflight::inspect(&file)` /
+`inspect_path(path)`.
+
+`reflex doctor --model <gguf>` adds the report to the health checks:
+
+- `gguf_preflight` -- architecture, dispatch kind, tensor count, context length, failure
+  or pass (same checks as above).
+- `model_quant` -- the tensor quant mix, e.g. `Q4_K:169,Q6_K:56`.
+- `model_vram_fit` -- an element-count-based f16/f32 resident-weight estimate against
+  the probed free/total VRAM: pass if it fits free, warn if it fits total but other work
+  is using the GPU, fail if it exceeds total.
+- `attention_path` -- which kernel family the architecture takes (`tiled prefill +
+  fused decode`, `mla_attention`, Gemma 4's 256/512 tiled prefill, Granite's online
+  decode), and a warning when a dense head dim has no tiled/decode kernel.
+- `model_notes` -- architecture caveats such as quant-residency support or
+  encoder-only restrictions.
+
+## Python bindings
+
+`bindings/python` is a zero-dependency ctypes wrapper over the C FFI. Set
+`REFLEX_LIBRARY` to `libreflex_engine.so`/`reflex_engine.dll`, or `pip install
+./bindings/python`:
+
+```python
+from reflex_engine import Model
+with Model.load("model.gguf") as m:
+    ids, text = m.generate("Once upon a time", max_new_tokens=16)
+    scored = m.system1("Sentiment:", [" positive", " negative"])
+    vec = m.embed("query: What is NeMo?")
+```
+
+It wraps `reflex_load/generate/system1_evaluate/embed/save_state/load_state`, frees
+every heap result in `finally`, and raises `ReflexError` carrying the stable
+`.kind`/`.code` from `ERROR_CODES`. Model handles are single-threaded, like the C
+contract and the engine itself.
 
 ## `reflex model-info`
 

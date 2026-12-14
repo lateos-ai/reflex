@@ -166,6 +166,8 @@ pub fn run(args: Vec<String>) {
 
     let file =
         GgufFile::open(&gguf_path).unwrap_or_else(|e| panic!("failed to open {gguf_path}: {e}"));
+    reflex_engine::preflight::inspect(&file)
+        .unwrap_or_else(|e| panic!("cannot bench {gguf_path}: {e}"));
     let gguf_open_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let e_gguf_open = sampler.measure();
     let device = diagnostics::init_device_with_diagnostics(0).unwrap_or_else(|e| panic!("{e}"));

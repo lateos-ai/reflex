@@ -3,6 +3,8 @@
 //! See README.md for the niche rationale and MVP ordering.
 
 pub mod aot;
+#[cfg(feature = "attestation")]
+pub mod attestation;
 pub mod calibration;
 #[cfg(feature = "json-output")]
 pub mod cli_output;
@@ -25,7 +27,10 @@ pub mod limits;
 pub mod lora;
 pub mod model;
 pub mod moe;
+pub mod preflight;
 pub mod sampling;
+pub mod sha256;
+pub mod snapshot;
 pub mod tokenizer;
 mod tokenizer_unicode;
 

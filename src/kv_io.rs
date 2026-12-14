@@ -386,7 +386,18 @@ pub fn export_kv(path: &str, cache: &ImportedKv) -> Result<(), ReflexError> {
     }
 }
 
-fn write_u32s(f: &mut std::fs::File, fields: &[(&str, usize)]) -> Result<(), ReflexError> {
+/// Writes any of the three layouts to an arbitrary writer. [`export_kv`] wraps
+/// this for a fresh file; [`crate::snapshot`] embeds the result after its own
+/// header, which is why the writer (not a path) is the primitive.
+pub fn export_kv_to<W: Write>(w: &mut W, cache: &ImportedKv) -> Result<(), ReflexError> {
+    match cache {
+        ImportedKv::Dense(c) => export_dense_kv_to(w, c),
+        ImportedKv::Hybrid(c) => export_hybrid_kv_to(w, c),
+        ImportedKv::Mla(c) => export_mla_kv_to(w, c),
+    }
+}
+
+fn write_u32s<W: Write>(f: &mut W, fields: &[(&str, usize)]) -> Result<(), ReflexError> {
     for (name, v) in fields {
         f.write_all(&(*v as u32).to_le_bytes())
             .map_err(|e| crate::reflex_err!(Io, "write {name}: {e}"))?;
@@ -394,25 +405,35 @@ fn write_u32s(f: &mut std::fs::File, fields: &[(&str, usize)]) -> Result<(), Ref
     Ok(())
 }
 
-fn create_with_header(path: &str, version: u32) -> Result<std::fs::File, ReflexError> {
-    let mut f =
-        std::fs::File::create(path).map_err(|e| crate::reflex_err!(Io, "create {path}: {e}"))?;
+fn write_header<W: Write>(f: &mut W, version: u32) -> Result<(), ReflexError> {
     f.write_all(MAGIC)
         .map_err(|e| crate::reflex_err!(Io, "write magic: {e}"))?;
     f.write_all(&version.to_le_bytes())
         .map_err(|e| crate::reflex_err!(Io, "write version: {e}"))?;
-    Ok(f)
+    Ok(())
+}
+
+fn create_file(path: &str) -> Result<std::fs::File, ReflexError> {
+    std::fs::File::create(path).map_err(|e| crate::reflex_err!(Io, "create {path}: {e}"))
 }
 
 pub fn export_dense_kv(path: &str, cache: &DenseKvCache) -> Result<(), ReflexError> {
+    let mut f = create_file(path)?;
+    export_dense_kv_to(&mut f, cache)
+}
+
+fn dense_version(cache: &DenseKvCache) -> Result<u32, ReflexError> {
     let kv = cache.k_caches.iter().chain(&cache.v_caches);
-    let version = match common_dtype(kv, "K/V caches")? {
+    Ok(match common_dtype(kv, "K/V caches")? {
         KvDtype::F32 => VERSION_DENSE_V4,
         KvDtype::F16 => VERSION_DENSE_F16,
-    };
-    let mut f = create_with_header(path, version)?;
+    })
+}
+
+fn export_dense_kv_to<W: Write>(f: &mut W, cache: &DenseKvCache) -> Result<(), ReflexError> {
+    write_header(f, dense_version(cache)?)?;
     write_u32s(
-        &mut f,
+        f,
         &[
             ("num_layers", cache.k_caches.len()),
             ("seq_len", cache.seq_len),
@@ -426,8 +447,8 @@ pub fn export_dense_kv(path: &str, cache: &DenseKvCache) -> Result<(), ReflexErr
         .map_err(|e| crate::reflex_err!(Io, "write space_prefix_next: {e}"))?;
 
     for (k, v) in cache.k_caches.iter().zip(&cache.v_caches) {
-        write_values(&mut f, k)?;
-        write_values(&mut f, v)?;
+        write_values(f, k)?;
+        write_values(f, v)?;
     }
     Ok(())
 }
@@ -444,6 +465,11 @@ pub fn import_dense_kv(path: &str) -> Result<DenseKvCache, ReflexError> {
 }
 
 pub fn export_hybrid_kv(path: &str, cache: &HybridKvCache) -> Result<(), ReflexError> {
+    let mut f = create_file(path)?;
+    export_hybrid_kv_to(&mut f, cache)
+}
+
+fn hybrid_version(cache: &HybridKvCache) -> Result<u32, ReflexError> {
     let attn = cache.layers.iter().flat_map(|l| match l {
         HybridLayerCacheData::Attn { k_cache, v_cache } => vec![k_cache, v_cache],
         HybridLayerCacheData::Gdn { .. } => vec![],
@@ -461,13 +487,16 @@ pub fn export_hybrid_kv(path: &str, cache: &HybridKvCache) -> Result<(), ReflexE
             "hybrid cache files keep the GatedDeltaNet state in f32"
         ));
     }
-    let version = match common_dtype(attn, "attention K/V caches")? {
+    Ok(match common_dtype(attn, "attention K/V caches")? {
         KvDtype::F32 => VERSION_HYBRID,
         KvDtype::F16 => VERSION_HYBRID_F16,
-    };
-    let mut f = create_with_header(path, version)?;
+    })
+}
+
+fn export_hybrid_kv_to<W: Write>(f: &mut W, cache: &HybridKvCache) -> Result<(), ReflexError> {
+    write_header(f, hybrid_version(cache)?)?;
     write_u32s(
-        &mut f,
+        f,
         &[
             ("num_layers", cache.layers.len()),
             ("seq_len", cache.seq_len),
@@ -492,15 +521,15 @@ pub fn export_hybrid_kv(path: &str, cache: &HybridKvCache) -> Result<(), ReflexE
     for layer in &cache.layers {
         match layer {
             HybridLayerCacheData::Attn { k_cache, v_cache } => {
-                write_values(&mut f, k_cache)?;
-                write_values(&mut f, v_cache)?;
+                write_values(f, k_cache)?;
+                write_values(f, v_cache)?;
             }
             HybridLayerCacheData::Gdn {
                 conv_state,
                 recurrent,
             } => {
-                write_values(&mut f, conv_state)?;
-                write_values(&mut f, recurrent)?;
+                write_values(f, conv_state)?;
+                write_values(f, recurrent)?;
             }
         }
     }
@@ -519,13 +548,23 @@ pub fn import_hybrid_kv(path: &str) -> Result<HybridKvCache, ReflexError> {
 }
 
 pub fn export_mla_kv(path: &str, cache: &MlaKvCache) -> Result<(), ReflexError> {
-    let version = match common_dtype(cache.kv_caches.iter(), "latent caches")? {
-        KvDtype::F32 => VERSION_MLA,
-        KvDtype::F16 => VERSION_MLA_F16,
-    };
-    let mut f = create_with_header(path, version)?;
+    let mut f = create_file(path)?;
+    export_mla_kv_to(&mut f, cache)
+}
+
+fn mla_version(cache: &MlaKvCache) -> Result<u32, ReflexError> {
+    Ok(
+        match common_dtype(cache.kv_caches.iter(), "latent caches")? {
+            KvDtype::F32 => VERSION_MLA,
+            KvDtype::F16 => VERSION_MLA_F16,
+        },
+    )
+}
+
+fn export_mla_kv_to<W: Write>(f: &mut W, cache: &MlaKvCache) -> Result<(), ReflexError> {
+    write_header(f, mla_version(cache)?)?;
     write_u32s(
-        &mut f,
+        f,
         &[
             ("num_layers", cache.kv_caches.len()),
             ("seq_len", cache.seq_len),
@@ -533,7 +572,7 @@ pub fn export_mla_kv(path: &str, cache: &MlaKvCache) -> Result<(), ReflexError> 
         ],
     )?;
     for kv in &cache.kv_caches {
-        write_values(&mut f, kv)?;
+        write_values(f, kv)?;
     }
     Ok(())
 }
@@ -553,14 +592,27 @@ pub fn import_mla_kv(path: &str) -> Result<MlaKvCache, ReflexError> {
 /// checks the file holds exactly the payload the header describes. The
 /// payload itself is not read here (see the module doc).
 pub fn import_kv(path: &str) -> Result<ImportedKv, ReflexError> {
+    import_kv_at(path, 0)
+}
+
+/// Like [`import_kv`], for a cache whose header starts at byte `base` of
+/// `path` rather than at the beginning. [`crate::snapshot`] stores a state's
+/// KV payload this way, after its own manifest, without copying it out first.
+pub fn import_kv_at(path: &str, base: u64) -> Result<ImportedKv, ReflexError> {
     let file = std::fs::File::open(path).map_err(|e| crate::reflex_err!(Io, "open {path}: {e}"))?;
     let file_len = file
         .metadata()
         .map_err(|e| crate::reflex_err!(Io, "stat {path}: {e}"))?
         .len();
+    if base > file_len {
+        return Err(crate::reflex_err!(
+            KvCache,
+            "{path}: KV payload offset {base} is past the end of the file ({file_len} bytes)"
+        ));
+    }
     let mut h = Header {
         file: Arc::new(file),
-        pos: 0,
+        pos: base,
     };
     let mut magic = [0u8; 4];
     h.read(&mut magic, "magic")?;
@@ -828,7 +880,7 @@ fn read_mla(h: &mut Header, p: &mut Payload, dtype: KvDtype) -> Result<MlaKvCach
 /// re-exporting it.
 const COPY_CHUNK_BYTES: usize = 8 << 20;
 
-fn write_values(f: &mut std::fs::File, values: &KvValues) -> Result<(), ReflexError> {
+fn write_values<W: Write>(f: &mut W, values: &KvValues) -> Result<(), ReflexError> {
     let err = |e: std::io::Error| crate::reflex_err!(Io, "write KV cache values: {e}");
     match values {
         KvValues::Host(v) => f.write_all(&f32_le_bytes(v)).map_err(err),

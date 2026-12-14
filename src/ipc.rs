@@ -196,6 +196,11 @@ pub struct IpcRequest {
     /// text so `crate::grammar` sees the properties in the order they're written.
     #[serde(default)]
     pub json_schema: Option<Box<serde_json::value::RawValue>>,
+    /// A regular expression the generated text (or every candidate, on the
+    /// `system1_evaluate` path) must fully match. Inline pattern; mutually
+    /// exclusive with `json_schema`. See [`crate::grammar::RegexSchema`].
+    #[serde(default)]
+    pub regex: Option<String>,
     /// `generate` path only: also end the generation at any of these token ids
     /// (e.g. a chat model's end-of-turn tokens), not just at the GGUF's EOS. The
     /// stop token is generated and returned, as EOS is. Empty (the default) stops
@@ -231,6 +236,7 @@ impl IpcRequest {
                 top_p: s.top_p,
                 seed: s.seed,
                 json_schema: None,
+                regex: None,
                 stop_token_ids: Vec::new(),
             },
         }
@@ -421,18 +427,33 @@ fn run_generate(
 ) -> Result<(Vec<u32>, String), ReflexError> {
     let mut sampling = req.sampling_params();
     sampling.stop_token_ids = req.stop_token_ids.clone();
-    if let Some(raw) = &req.json_schema {
+    if req.json_schema.is_some() && req.regex.is_some() {
+        return Err(ReflexError::InvalidInput(
+            "json_schema and regex are mutually exclusive constraints".to_string(),
+        ));
+    }
+    if req.json_schema.is_some() || req.regex.is_some() {
         if req.pin_prefix || req.export_kv.is_some() {
             let field = if req.pin_prefix {
                 "pin_prefix"
             } else {
                 "export_kv"
             };
+            let what = if req.regex.is_some() {
+                "regex"
+            } else {
+                "json_schema"
+            };
             return Err(ReflexError::InvalidInput(format!(
-                "json_schema can't be combined with {field}: that keeps the state after the prompt, before any value is generated"
+                "{what} can't be combined with {field}: that keeps the state after the prompt, before any value is generated"
             )));
         }
-        sampling.json_schema = Some(model.compile_json_schema(raw.get())?);
+        if let Some(raw) = &req.json_schema {
+            sampling.json_schema = Some(model.compile_json_schema(raw.get())?);
+        }
+        if let Some(pattern) = &req.regex {
+            sampling.regex = Some(model.compile_regex(pattern)?);
+        }
     }
     let result = run_generate_with(
         model,
@@ -443,7 +464,11 @@ fn run_generate(
         on_first_token,
         on_token,
     );
-    *mask_ms = sampling.json_schema.as_ref().map(|s| s.mask_ms_total());
+    *mask_ms = sampling
+        .json_schema
+        .as_ref()
+        .map(|s| s.mask_ms_total())
+        .or_else(|| sampling.regex.as_ref().map(|r| r.mask_ms_total()));
     result
 }
 
@@ -580,8 +605,8 @@ fn kv_fields_on_candidates_err() -> ReflexError {
 }
 
 /// Checks a `system1_evaluate` request's fields before any model work: it may
-/// resume from `use_pinned` or `import_kv` (not both), and can't keep a prefix
-/// or take a `json_schema`.
+/// resume from `use_pinned` or `import_kv` (not both), and can't keep a prefix.
+/// `json_schema`/`regex` are allowed here and filter the candidate list.
 fn check_candidates_fields(req: &IpcRequest) -> Result<(), ReflexError> {
     if req.export_kv.is_some() || req.export_kv_dtype.is_some() || req.pin_prefix {
         return Err(kv_fields_on_candidates_err());
@@ -591,9 +616,9 @@ fn check_candidates_fields(req: &IpcRequest) -> Result<(), ReflexError> {
             "use_pinned can't be combined with import_kv".to_string(),
         ));
     }
-    if req.json_schema.is_some() {
+    if req.json_schema.is_some() && req.regex.is_some() {
         return Err(ReflexError::InvalidInput(
-            "json_schema applies only to generate requests (empty candidates)".to_string(),
+            "json_schema and regex are mutually exclusive constraints".to_string(),
         ));
     }
     Ok(())
@@ -610,9 +635,29 @@ fn run_system1(
     kv_io_ms: &mut Option<f64>,
 ) -> Result<crate::model::System1Response, ReflexError> {
     check_candidates_fields(req)?;
-    let candidates: Vec<System1Candidate> = req
+    let schema = match &req.json_schema {
+        Some(raw) => Some(model.compile_json_schema(raw.get())?),
+        None => None,
+    };
+    let regex = match &req.regex {
+        Some(pattern) => Some(model.compile_regex(pattern)?),
+        None => None,
+    };
+    let kept: Vec<&String> = req
         .candidates
         .iter()
+        .filter(|text| {
+            schema.as_ref().is_none_or(|s| s.accepts(text))
+                && regex.as_ref().is_none_or(|r| r.accepts(text))
+        })
+        .collect();
+    if kept.is_empty() {
+        return Err(ReflexError::InvalidInput(
+            "no candidates satisfy the json_schema/regex constraint".to_string(),
+        ));
+    }
+    let candidates: Vec<System1Candidate> = kept
+        .into_iter()
         .map(|text| System1Candidate { text: text.clone() })
         .collect();
     if !req.use_pinned && req.import_kv.is_none() {
@@ -915,6 +960,7 @@ fn check_label_fields(req: &IpcRequest) -> Result<(), ReflexError> {
         (req.pin_prefix, "pin_prefix"),
         (req.use_pinned, "use_pinned"),
         (req.json_schema.is_some(), "json_schema"),
+        (req.regex.is_some(), "regex"),
         (!req.stop_token_ids.is_empty(), "stop_token_ids"),
     ];
     if let Some((_, field)) = conflicting.iter().find(|(set, _)| *set) {
@@ -937,6 +983,7 @@ fn run_embed(model: &Model, req: &IpcRequest) -> Result<crate::model::Embedding,
         (req.pin_prefix, "pin_prefix"),
         (req.use_pinned, "use_pinned"),
         (req.json_schema.is_some(), "json_schema"),
+        (req.regex.is_some(), "regex"),
         (!req.stop_token_ids.is_empty(), "stop_token_ids"),
     ];
     if let Some((_, field)) = conflicting.iter().find(|(set, _)| *set) {
@@ -1414,6 +1461,7 @@ mod tests {
             (r#", "pin_prefix": true"#, "pin_prefix"),
             (r#", "use_pinned": true"#, "use_pinned"),
             (r#", "json_schema": {"type": "string"}"#, "json_schema"),
+            (r#", "regex": "[a-z]+""#, "regex"),
             (r#", "stop_token_ids": [1]"#, "stop_token_ids"),
         ] {
             let err = check_label_fields(&label_req(extra)).unwrap_err();
@@ -1449,6 +1497,8 @@ mod tests {
             r#", "use_pinned": true"#,
             r#", "import_kv": "sys.cskv""#,
             r#", "use_pinned": true, "timings": true"#,
+            r#", "json_schema": {"type": "string"}"#,
+            r#", "regex": "[a-z]+""#,
         ] {
             let req = candidates_req(extra);
             assert!(check_candidates_fields(&req).is_ok(), "{extra}");
@@ -1466,8 +1516,7 @@ mod tests {
             r#", "use_pinned": true, "pin_prefix": true"#,
             r#", "import_kv": "sys.cskv", "export_kv": "out.cskv""#,
             r#", "use_pinned": true, "import_kv": "sys.cskv""#,
-            r#", "json_schema": {"type": "string"}"#,
-            r#", "use_pinned": true, "json_schema": {"type": "string"}"#,
+            r#", "json_schema": {"type": "string"}, "regex": "[a-z]+""#,
             r#", "export_kv_dtype": "f16""#,
         ] {
             let err = check_candidates_fields(&candidates_req(extra)).unwrap_err();

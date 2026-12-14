@@ -133,8 +133,8 @@ for the same GPU, else the nearest compute capability. A reference is a
 numbers that were measured and published (leave out a phase that wasn't).
 `PROVE_IT_RUNS` sets the run count, `REFLEX_BIN` skips the build.
 
-Optional features (`ipc`, `json-output`, `download`, `nvml`) and their extra
-host dependencies are listed in the reference's
+Optional features (`ipc`, `json-output`, `download`, `nvml`, `attestation`) and their
+extra host dependencies are listed in the reference's
 [Build features](reference.md#build-features) section.
 
 The toolchain is pinned in `rust-toolchain.toml` (rustup installs it on first use). A
@@ -290,6 +290,16 @@ Rules that follow from measured regressions:
   attention cubins byte-identical when touching the shared kernel bodies: the
   bidirectional path is a `CAUSAL` template flag, not a runtime branch. Design:
   [design/embeddings.md](design/embeddings.md).
+- **Host-only preflight runs before CUDA.** `src/model/preflight.rs` (entry point
+  `reflex_engine::preflight::inspect`/`inspect_path`) parses the header and reuses the
+  per-architecture config parsers to reject unsupported architectures/features, MTP
+  heads, unknown `ggml_type`s and missing metadata. `generate`/`system1`/`bench`/
+  `check`/`embed`/`stdio`/`uds`/FFI call it right after `GgufFile::open`, before
+  `CudaDevice::new`. A new loader must be added to its dispatch alongside
+  `Model::load_with_options`; the load still validates, so a miss fails safe. It is
+  host-only and runs in `REFLEX_SKIP_CUDA=1` builds. `reflex doctor --model` reports its
+  quant mix, f16/f32 resident estimate vs. free VRAM and the architecture's attention
+  path.
 
 ## GGUF metadata conventions
 

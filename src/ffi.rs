@@ -12,10 +12,11 @@
 //! `reflex_system1_evaluate` (prompt + candidate strings in, per-candidate
 //! scores/probabilities out -- see `crate::model::Model::system1_evaluate`'s
 //! doc comment), `reflex_embed` (text in, embedding out, for an embedding
-//! model -- see `crate::model::Model::embed`), `reflex_free`. Phase 3's `--export-kv`/`--import-kv`
-//! state I/O is deliberately **not** exposed here -- confirmed out of scope
-//! for this round, a separable capability an embedding host may not need
-//! yet.
+//! model -- see `crate::model::Model::embed`), `reflex_free`. KV state I/O is
+//! exposed as caller-managed snapshots (`reflex_save_state`/`reflex_load_state`,
+//! the same files as the CLI's `--save-state`/`--load-state`); the raw
+//! `--export-kv`/`--import-kv` payload format stays CLI/IPC-only, a separable
+//! capability an embedding host may not need.
 //!
 //! **Panics never cross the FFI boundary.** Every entry point wraps its body
 //! in `catch_unwind` and converts both an `Err(ReflexError)` and a caught panic
@@ -54,6 +55,12 @@ use std::ptr;
 /// never its layout.
 pub struct ReflexModel {
     model: Model,
+    /// The load path, kept so `reflex_save_state`/`reflex_load_state` can hash
+    /// the exact model file without the caller passing it again.
+    gguf_path: String,
+    /// A state loaded by `reflex_load_state`, reused as the prefix for every
+    /// subsequent `reflex_generate` until replaced or the handle is freed.
+    loaded_state: Option<crate::kv_io::ImportedKv>,
 }
 
 thread_local! {
@@ -181,6 +188,11 @@ pub unsafe extern "C" fn reflex_load(
                 "reflex_load: failed to open {gguf_path_str:?}: {e}"
             ))
         })?;
+        crate::preflight::inspect(&file).map_err(|e| {
+            e.rewrap(format!(
+                "reflex_load: {gguf_path_str:?} cannot run on this build: {e}"
+            ))
+        })?;
         let device = CudaDevice::new(0)
             .map_err(|e| crate::gpu_err!(e, "reflex_load: failed to init CUDA device 0: {e}"))?;
         let opts = LoadOptions {
@@ -191,7 +203,11 @@ pub unsafe extern "C" fn reflex_load(
         if let Some(lora_path_str) = lora_path_str {
             model.apply_lora(Path::new(lora_path_str))?;
         }
-        Ok(ReflexModel { model })
+        Ok(ReflexModel {
+            model,
+            gguf_path: gguf_path_str.to_string(),
+            loaded_state: None,
+        })
     }));
 
     match result {
@@ -222,10 +238,10 @@ pub struct ReflexGenerateResult {
 
 /// Runs a forward pass and up to `max_new_tokens` greedy-decoded generation
 /// steps (feeding each generated id back in, stopping early on the
-/// tokenizer's EOS) starting fresh from `prompt` -- the same behavior as
-/// `reflex generate <gguf> <prompt> --max-tokens <max_new_tokens>` with
-/// neither `--export-kv` nor `--import-kv`. Phase 3's `--import-kv` resume
-/// path is not exposed through this FFI round (see module doc comment).
+/// tokenizer's EOS) -- the same behavior as
+/// `reflex generate <gguf> <prompt> --max-tokens <max_new_tokens>`. Starts
+/// fresh unless `reflex_load_state` was called on this handle, in which case
+/// `prompt` is the continuation after the loaded prefix.
 ///
 /// `handle` must come from `reflex_load` and not have been freed yet.
 /// `prompt` must be a non-NULL, NUL-terminated UTF-8 C string; `max_new_tokens`
@@ -278,12 +294,13 @@ pub unsafe extern "C" fn reflex_generate(
                     "reflex_generate: prompt is not valid UTF-8: {e}"
                 )
             })?;
-            let model = unsafe { &(*handle).model };
+            let handle = unsafe { &*handle };
+            let model = &handle.model;
 
             let (tokens, text) = model.generate(
                 prompt_str,
                 max_new_tokens,
-                None,
+                handle.loaded_state.as_ref(),
                 &crate::sampling::SamplingParams::default(),
                 |_logits| {},
                 |_id, _text| {},
@@ -310,6 +327,135 @@ pub unsafe extern "C" fn reflex_generate(
             unsafe { ptr::write(out, r) };
             0
         }
+        Ok(Err(e)) => {
+            set_last_error(e);
+            -1
+        }
+        Err(payload) => {
+            set_last_panic(payload);
+            -1
+        }
+    }
+}
+
+/// Captures the KV state after `prompt` and writes a self-describing state file
+/// to `state_path` (see `crate::snapshot` for the format). The file records the
+/// model's GGUF SHA-256, architecture, weight dtype and the exact prompt token
+/// ids; `reflex_load_state` rejects it unless all of them match.
+///
+/// This is caller-managed state: the engine does not remember, name or index
+/// the file after this call. Returns 0 on success, -1 on failure (call
+/// `reflex_last_error`).
+///
+/// # Safety
+/// `handle` must be live and not used concurrently. `prompt` and `state_path`
+/// must be valid NUL-terminated UTF-8 C strings.
+#[no_mangle]
+pub unsafe extern "C" fn reflex_save_state(
+    handle: *mut ReflexModel,
+    prompt: *const c_char,
+    state_path: *const c_char,
+) -> c_int {
+    clear_last_error();
+    let result = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(), ReflexError> {
+        if handle.is_null() {
+            return Err(ReflexError::InvalidInput(
+                "reflex_save_state: handle must not be NULL".to_string(),
+            ));
+        }
+        let prompt_str = unsafe { CStr::from_ptr(prompt) }.to_str().map_err(|e| {
+            crate::reflex_err!(
+                InvalidInput,
+                "reflex_save_state: prompt is not valid UTF-8: {e}"
+            )
+        })?;
+        let path = unsafe { CStr::from_ptr(state_path) }
+            .to_str()
+            .map_err(|e| {
+                crate::reflex_err!(
+                    InvalidInput,
+                    "reflex_save_state: state_path is not valid UTF-8: {e}"
+                )
+            })?;
+        let handle = unsafe { &*handle };
+        let model = &handle.model;
+        let model_sha = crate::snapshot::file_sha256(&handle.gguf_path)?;
+        let (_ids, _text, state, _) = model.generate_pin_prefix(
+            prompt_str,
+            crate::model::Resume::Fresh,
+            &crate::sampling::SamplingParams::default(),
+            |_logits| {},
+            |_id, _text| {},
+        )?;
+        let prompt_ids = model.encode_prompt_ids(prompt_str)?;
+        let cache = model.download_prefix_as(&state, model.kv_cache_dtype())?;
+        drop(state);
+        crate::snapshot::save(
+            path,
+            &crate::snapshot::SnapshotHeader {
+                arch: model.architecture_kind().as_str().to_string(),
+                quant: model.weights_dtype().as_str().to_string(),
+                model_sha256: model_sha,
+                prefix_text: prompt_str.to_string(),
+                token_ids: prompt_ids,
+            },
+            &cache,
+        )
+    }));
+    match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            set_last_error(e);
+            -1
+        }
+        Err(payload) => {
+            set_last_panic(payload);
+            -1
+        }
+    }
+}
+
+/// Loads a state file written by `reflex_save_state` and uses it as the prefix
+/// for every subsequent `reflex_generate` on this handle. `prompt` passed to
+/// those calls is then the continuation after the saved prefix, exactly as with
+/// the CLI's `--load-state`.
+///
+/// The state is validated against this handle's model file, architecture,
+/// weight dtype and tokenizer before it is accepted. Returns 0 on success, -1
+/// on failure (call `reflex_last_error`).
+///
+/// # Safety
+/// `handle` must be live and not used concurrently. `state_path` must be a
+/// valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn reflex_load_state(
+    handle: *mut ReflexModel,
+    state_path: *const c_char,
+) -> c_int {
+    clear_last_error();
+    let result = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(), ReflexError> {
+        if handle.is_null() {
+            return Err(ReflexError::InvalidInput(
+                "reflex_load_state: handle must not be NULL".to_string(),
+            ));
+        }
+        let path = unsafe { CStr::from_ptr(state_path) }
+            .to_str()
+            .map_err(|e| {
+                crate::reflex_err!(
+                    InvalidInput,
+                    "reflex_load_state: state_path is not valid UTF-8: {e}"
+                )
+            })?;
+        let handle = unsafe { &mut *handle };
+        let model_sha = crate::snapshot::file_sha256(&handle.gguf_path)?;
+        let snapshot = crate::snapshot::load(path)?;
+        snapshot.validate_for(&handle.model, &model_sha)?;
+        handle.loaded_state = Some(snapshot.kv);
+        Ok(())
+    }));
+    match result {
+        Ok(Ok(())) => 0,
         Ok(Err(e)) => {
             set_last_error(e);
             -1

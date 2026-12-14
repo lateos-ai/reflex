@@ -44,6 +44,16 @@
 #define REFLEX_LEGACY_ATTN_MAX_POSITIONS 11264
 
 /**
+ * Most prompts one call may score. Each one is a prefill of its own tokens.
+ */
+#define MAX_LABEL_PROMPTS 256
+
+/**
+ * Most labels one prompt may read (lev's label table holds 255).
+ */
+#define MAX_LABELS_PER_PROMPT 255
+
+/**
  * Stable machine-readable error categories, shared by the C FFI
  * (`reflex_last_error_code`) and the IPC protocol (`error_kind`). Values never change
  * meaning; new categories are only ever appended.
@@ -78,6 +88,14 @@ typedef enum {
  * never its layout.
  */
 typedef struct ReflexModel ReflexModel;
+
+/**
+ * Element type matrix weights are stored in on the device (`--weights`,
+ * `REFLEX_WEIGHTS`). Only matrix weights (see [`is_matrix_weight`]) follow it;
+ * norms, biases, routers and every activation and KV-cache buffer are `f32`
+ * in both modes.
+ */
+typedef struct WeightsDtype WeightsDtype;
 
 /**
  * Output of `reflex_generate`. `token_ids`/`text` are heap buffers owned
@@ -145,6 +163,8 @@ typedef struct {
     uintptr_t prompt_tokens;
 } ReflexEmbedResult;
 
+
+
 /**
  * Returns the last error message set by this thread's most recent failing
  * `reflex_*` call, or NULL if the most recent call succeeded (or none
@@ -172,6 +192,10 @@ ReflexErrorCode reflex_last_error_code(void);
  * which architectures/tensors are accepted; DeepSeek-V2/V3 MLA rejects any
  * LoRA path).
  *
+ * Matrix weights are stored in the dtype `REFLEX_WEIGHTS` names (`f16` or
+ * `f32`), or `WeightsDtype::DEFAULT` when it is unset -- this entry point
+ * takes no options struct, so the environment is how a C host picks f32.
+ *
  * Returns an opaque handle to free with `reflex_free`, or NULL on
  * failure (call `reflex_last_error` for why). `gguf_path` must be
  * non-NULL; `lora_path` may be NULL. Both, when non-NULL, must be
@@ -187,10 +211,10 @@ ReflexModel *reflex_load(const char *gguf_path, const char *lora_path);
 /**
  * Runs a forward pass and up to `max_new_tokens` greedy-decoded generation
  * steps (feeding each generated id back in, stopping early on the
- * tokenizer's EOS) starting fresh from `prompt` -- the same behavior as
- * `reflex generate <gguf> <prompt> --max-tokens <max_new_tokens>` with
- * neither `--export-kv` nor `--import-kv`. Phase 3's `--import-kv` resume
- * path is not exposed through this FFI round (see module doc comment).
+ * tokenizer's EOS) -- the same behavior as
+ * `reflex generate <gguf> <prompt> --max-tokens <max_new_tokens>`. Starts
+ * fresh unless `reflex_load_state` was called on this handle, in which case
+ * `prompt` is the continuation after the loaded prefix.
  *
  * `handle` must come from `reflex_load` and not have been freed yet.
  * `prompt` must be a non-NULL, NUL-terminated UTF-8 C string; `max_new_tokens`
@@ -214,6 +238,38 @@ int reflex_generate(ReflexModel *handle,
                     ReflexGenerateResult *out);
 
 /**
+ * Captures the KV state after `prompt` and writes a self-describing state file
+ * to `state_path` (see `crate::snapshot` for the format). The file records the
+ * model's GGUF SHA-256, architecture, weight dtype and the exact prompt token
+ * ids; `reflex_load_state` rejects it unless all of them match.
+ *
+ * This is caller-managed state: the engine does not remember, name or index
+ * the file after this call. Returns 0 on success, -1 on failure (call
+ * `reflex_last_error`).
+ *
+ * # Safety
+ * `handle` must be live and not used concurrently. `prompt` and `state_path`
+ * must be valid NUL-terminated UTF-8 C strings.
+ */
+int reflex_save_state(ReflexModel *handle, const char *prompt, const char *state_path);
+
+/**
+ * Loads a state file written by `reflex_save_state` and uses it as the prefix
+ * for every subsequent `reflex_generate` on this handle. `prompt` passed to
+ * those calls is then the continuation after the saved prefix, exactly as with
+ * the CLI's `--load-state`.
+ *
+ * The state is validated against this handle's model file, architecture,
+ * weight dtype and tokenizer before it is accepted. Returns 0 on success, -1
+ * on failure (call `reflex_last_error`).
+ *
+ * # Safety
+ * `handle` must be live and not used concurrently. `state_path` must be a
+ * valid NUL-terminated UTF-8 C string.
+ */
+int reflex_load_state(ReflexModel *handle, const char *state_path);
+
+/**
  * Frees the buffers inside a `ReflexGenerateResult` previously filled by
  * `reflex_generate`, and zeroes the struct out. Safe to call on a
  * zeroed/all-NULL struct (no-op), and safe to call more than once on the
@@ -232,9 +288,7 @@ void reflex_free_generate_result(ReflexGenerateResult *result);
  * for each of `num_candidates` candidate strings in `candidate_texts`. No
  * argmax-then-feedback decode loop runs -- single-token candidates are
  * scored in one batched gather-GEMV, multi-token candidates via a short
- * teacher-forced continuation. Every architecture is supported; on the Qwen3.5
- * hybrid models each candidate must be a single token (multi-token candidates
- * fail with `REFLEX_ERROR_CODE_INVALID_INPUT`).
+ * teacher-forced continuation. Every architecture is supported.
  *
  * `handle` must come from `reflex_load` and not have been freed yet.
  * `prompt` must be a non-NULL, NUL-terminated UTF-8 C string. `candidate_texts`

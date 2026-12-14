@@ -1,0 +1,93 @@
+# Tag-driven release build: one artifact per kernel-image mode, so a deployment
+# can pick the image that matches its GPU pool instead of paying a JIT tax or
+# rebuilding on every host.
+#
+#   portable            forward-compatible PTX, JIT'd by the driver (smallest,
+#                       slowest first load)
+#   sm75/sm86/sm89/sm90 one native cubin each, zero driver JIT, single arch
+#   fatbin              native cubins for sm_75+sm_86+sm_89+sm_90 plus PTX
+#                       fallback for newer GPUs (the mixed-pool default)
+#
+# `reflex doctor` reports which image the detected GPU gets, so a user can pick
+# the right artifact rather than guessing.
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: portable
+            arch: ""
+            archs: ""
+          - mode: sm75
+            arch: "sm_75"
+            archs: ""
+          - mode: sm86
+            arch: "sm_86"
+            archs: ""
+          - mode: sm89
+            arch: "sm_89"
+            archs: ""
+          - mode: sm90
+            arch: "sm_90"
+            archs: ""
+          - mode: fatbin
+            arch: ""
+            archs: "sm_75,sm_86,sm_89,sm_90"
+    env:
+      REFLEX_CUDA_ARCH: ${{ matrix.arch }}
+      REFLEX_CUDA_ARCHS: ${{ matrix.archs }}
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Jimver/cuda-toolkit@v0.2.20
+        with:
+          cuda: "12.4.1"
+          method: "network"
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Build
+        run: |
+          cargo build --release --locked --no-default-features \
+            --features ipc,json-output,nvml,attestation
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="reflex-${{ github.ref_name }}-linux-x86_64-${{ matrix.mode }}"
+          mkdir -p "dist/$name/include" "dist/$name/bindings"
+          cp target/release/reflex "dist/$name/"
+          cp target/release/libreflex_engine.so "dist/$name/" 2>/dev/null || true
+          cp include/reflex_engine.h "dist/$name/include/"
+          cp README.md LICENSE "dist/$name/" 2>/dev/null || true
+          cp -r bindings/python "dist/$name/bindings/python"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.mode }}
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.tar.gz*
+          generate_release_notes: true

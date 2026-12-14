@@ -18,6 +18,8 @@
 //! [--region <str>] [--max-tokens-cap <n>] [--max-prompt-bytes <n>]
 //! [--max-queue-depth <n>] [--request-timeout-secs <n>]`
 
+#[cfg(feature = "attestation")]
+mod attestation;
 mod chat_template;
 mod classify;
 mod embeddings;
@@ -62,7 +64,25 @@ struct AppState {
     model_info: ModelInfo,
     /// What `/v1/systemone` can do with this GGUF, decided at startup.
     systemone: systemone::Support,
+    /// Optional Ed25519 audit sink (`--features attestation`, env-gated).
+    #[cfg(feature = "attestation")]
+    auditor: Option<Arc<attestation::Auditor>>,
 }
+
+/// Accumulates a streamed reply so its audit record covers what the caller
+/// actually received, not just the prompt. Cheap no-op when attestation is off.
+#[cfg(feature = "attestation")]
+#[derive(Clone)]
+struct StreamAudit {
+    auditor: Arc<attestation::Auditor>,
+    chat_id: String,
+    model: String,
+    prompt: String,
+}
+
+#[cfg(not(feature = "attestation"))]
+#[derive(Clone)]
+struct StreamAudit;
 
 impl AppState {
     fn next_chat_id(&self) -> String {
@@ -418,6 +438,8 @@ async fn main() {
         stop_tokens,
         model_info,
         systemone,
+        #[cfg(feature = "attestation")]
+        auditor: attestation::Auditor::from_env().map(Arc::new),
     });
 
     // Fails the process fast and observably the moment the managed `reflex` child is
@@ -773,6 +795,15 @@ async fn chat_completions(
         if let Some(err) = first.as_ref().and_then(engine_error) {
             return engine_error_response(&err);
         }
+        #[cfg(feature = "attestation")]
+        let audit = state.auditor.clone().map(|auditor| StreamAudit {
+            auditor,
+            chat_id: chat_id.clone(),
+            model: model_label.clone(),
+            prompt: prompt.clone(),
+        });
+        #[cfg(not(feature = "attestation"))]
+        let audit: Option<StreamAudit> = None;
         let sse_stream = build_sse_stream(
             first,
             rx,
@@ -783,6 +814,7 @@ async fn chat_completions(
             deadline,
             timeout,
             state.stop_tokens.clone(),
+            audit,
         );
         Sse::new(sse_stream)
             .keep_alive(KeepAlive::default())
@@ -796,6 +828,7 @@ async fn chat_completions(
             prompt,
             max_tokens,
             state.stop_tokens.clone(),
+            Arc::clone(&state),
         );
         match tokio::time::timeout_at(deadline, response).await {
             Ok(response) => response,
@@ -835,7 +868,18 @@ async fn classify_handler(
     if let Some(response) = request_limit_violation(&state.limits, bytes, 0) {
         return response;
     }
-    let line = match serde_json::to_string(&classify::ipc_request(&prompt, &req)) {
+    let ipc = match classify::ipc_request(&prompt, &req) {
+        Ok(v) => v,
+        Err(e) => {
+            return error_response_with(
+                StatusCode::BAD_REQUEST,
+                e,
+                "invalid_request_error",
+                Some("invalid_input"),
+            )
+        }
+    };
+    let line = match serde_json::to_string(&ipc) {
         Ok(l) => l,
         Err(e) => {
             return error_response(
@@ -861,7 +905,26 @@ async fn classify_handler(
                 return engine_error_response(&err);
             }
             return match classify::build_response(&v, id, now_unix(), model_label) {
-                Ok(r) => (StatusCode::OK, Json(r)).into_response(),
+                Ok(r) => {
+                    #[cfg(feature = "attestation")]
+                    if let Some(auditor) = &state.auditor {
+                        let ids: Vec<u32> = v
+                            .get("candidates")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.get(r.label_index))
+                            .and_then(|c| c.get("token_ids"))
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_u64)
+                                    .map(|x| x as u32)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        auditor.log("classify", &r.model, &r.id, &prompt, &ids, &r.label);
+                    }
+                    (StatusCode::OK, Json(r)).into_response()
+                }
                 Err(e) => {
                     error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("sidecar: {e}"))
                 }
@@ -944,6 +1007,12 @@ async fn systemone_handler(
         })
         .unwrap_or_else(|| state.model_label.clone());
     let timeout = state.limits.request_timeout;
+    let audit_prompt = plan.prompts.join("\n");
+    let audit_model = model_label.clone();
+    #[cfg(not(feature = "attestation"))]
+    let _ = (&audit_prompt, &audit_model);
+    #[cfg(feature = "attestation")]
+    let audit_sink = state.auditor.clone();
     let response = async move {
         while let Some(v) = rx.recv().await {
             if v.get("event").and_then(Value::as_str) != Some("final") {
@@ -953,7 +1022,21 @@ async fn systemone_handler(
                 return engine_error_response(&err);
             }
             return match model.build_response(&parsed, &v, model_label) {
-                Ok(r) => (StatusCode::OK, Json(r)).into_response(),
+                Ok(r) => {
+                    #[cfg(feature = "attestation")]
+                    if let Some(auditor) = &audit_sink {
+                        let text = serde_json::to_string(&r).unwrap_or_default();
+                        auditor.log(
+                            "system1",
+                            &audit_model,
+                            "systemone",
+                            &audit_prompt,
+                            &[],
+                            &text,
+                        );
+                    }
+                    (StatusCode::OK, Json(r)).into_response()
+                }
                 Err(e) => {
                     error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("sidecar: {e}"))
                 }
@@ -1068,6 +1151,17 @@ async fn embeddings_handler(
                 }
             };
             prompt_tokens += tokens;
+            #[cfg(feature = "attestation")]
+            if let Some(auditor) = &state.auditor {
+                auditor.log(
+                    "embeddings",
+                    &model_label,
+                    &format!("embeddings-{index}"),
+                    text,
+                    &[],
+                    "",
+                );
+            }
             data.push(embeddings::EmbeddingData {
                 object: "embedding",
                 index,
@@ -1095,6 +1189,8 @@ async fn embeddings_handler(
     }
 }
 
+#[allow(unused_variables)]
+#[allow(clippy::too_many_arguments)]
 async fn non_streaming_response(
     mut rx: tokio::sync::mpsc::Receiver<Value>,
     chat_id: String,
@@ -1103,6 +1199,7 @@ async fn non_streaming_response(
     prompt: String,
     requested_max_tokens: usize,
     stop_tokens: stop_tokens::StopTokens,
+    state: Arc<AppState>,
 ) -> Response {
     while let Some(v) = rx.recv().await {
         let event = v.get("event").and_then(Value::as_str).unwrap_or("");
@@ -1120,7 +1217,15 @@ async fn non_streaming_response(
         let text = stop_tokens
             .strip(v.get("text").and_then(Value::as_str).unwrap_or(""), last_id)
             .to_string();
-        let completion_tokens = token_ids.map(|a| a.len()).unwrap_or(0);
+        let generated_ids: Vec<u32> = token_ids
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_u64)
+                    .map(|id| id as u32)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let completion_tokens = generated_ids.len();
         let prompt_tokens = estimate_prompt_tokens(&prompt);
         let response = ChatCompletionResponse {
             id: chat_id,
@@ -1141,6 +1246,17 @@ async fn non_streaming_response(
                 total_tokens: prompt_tokens + completion_tokens as u32,
             },
         };
+        #[cfg(feature = "attestation")]
+        if let Some(auditor) = &state.auditor {
+            auditor.log(
+                "chat",
+                &response.model,
+                &response.id,
+                &prompt,
+                &generated_ids,
+                &response.choices[0].message.content,
+            );
+        }
         return (StatusCode::OK, Json(response)).into_response();
     }
     error_response(
@@ -1154,6 +1270,7 @@ async fn non_streaming_response(
 /// Past `deadline` the stream sends one OpenAI-style `{"error": ...}` event and
 /// ends (headers are already sent, so a status code is no longer possible).
 #[allow(clippy::too_many_arguments)]
+#[allow(unused_variables)]
 fn build_sse_stream(
     first: Option<Value>,
     mut rx: tokio::sync::mpsc::Receiver<Value>,
@@ -1164,8 +1281,13 @@ fn build_sse_stream(
     deadline: Instant,
     timeout: Duration,
     stop_tokens: stop_tokens::StopTokens,
+    audit: Option<StreamAudit>,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     async_stream::stream! {
+        #[cfg(feature = "attestation")]
+        let mut audit_ids: Vec<u32> = Vec::new();
+        #[cfg(feature = "attestation")]
+        let mut audit_text = String::new();
         let role_chunk = ChatCompletionChunk {
             id: chat_id.clone(),
             object: "chat.completion.chunk",
@@ -1207,6 +1329,13 @@ fn build_sse_stream(
                     continue; // the stop token: its text isn't part of the reply
                 }
                 let text = v.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                #[cfg(feature = "attestation")]
+                {
+                    if let Some(id) = token_id {
+                        audit_ids.push(id);
+                    }
+                    audit_text.push_str(&text);
+                }
                 let chunk = ChatCompletionChunk {
                     id: chat_id.clone(),
                     object: "chat.completion.chunk",
@@ -1249,6 +1378,17 @@ fn build_sse_stream(
                 yield Ok(Event::default().data(serde_json::to_string(&final_chunk).unwrap()));
                 break;
             }
+        }
+        #[cfg(feature = "attestation")]
+        if let Some(a) = &audit {
+            a.auditor.log(
+                "chat",
+                &a.model,
+                &a.chat_id,
+                &a.prompt,
+                &audit_ids,
+                &audit_text,
+            );
         }
         yield Ok(Event::default().data("[DONE]"));
     }
@@ -1478,6 +1618,7 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
             Duration::from_secs(5),
             stop_tokens::StopTokens::from_pairs(&[(2, "</s>")]),
+            None,
         );
         let bytes = axum::body::to_bytes(Sse::new(stream).into_response().into_body(), usize::MAX)
             .await

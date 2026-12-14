@@ -46,6 +46,11 @@ hf-hub = { version = "0.3", optional = true }
 # runtime via dlopen (never linked at build time), so this feature never breaks
 # a REFLEX_SKIP_CUDA=1 dev build.
 nvml-wrapper = { version = "0.13", optional = true }
+# Ed25519 attestation signing (`src/attestation.rs`), behind the `attestation`
+# feature so the default build keeps its documented dependency footprint. ring
+# ships its own portable/AES-NI assembly and needs only a C toolchain on the
+# host -- no OpenSSL.
+ring = { version = "0.17", optional = true }
 
 [features]
 # Explicit (rather than relying on Cargo's implicit "no default key = no default
@@ -69,6 +74,9 @@ nvml = ["dep:nvml-wrapper"]
 # src/cli_output.rs) -- deliberately its own feature rather than reusing `ipc`,
 # since JSON output is orthogonal to the IPC transport.
 json-output = ["dep:serde", "dep:serde_json"]
+# `--signing-key`/`--attestation-out`/`--audit-log` on generate/system1 (see
+# src/attestation.rs). Off by default; needs a C toolchain for ring, no OpenSSL.
+attestation = ["dep:ring"]
 
 [[bin]]
 name = "reflex"

@@ -22,7 +22,11 @@
 //! checks would be exactly the kind of fabricated measurement this project's
 //! energy work avoids.
 //!
-//! Usage: `reflex doctor [--json]`
+//! Usage: `reflex doctor [--json] [--model <path-to-gguf>]`
+//!
+//! `--model` adds host-only GGUF checks (architecture/feature rejection, quant
+//! mix, f16/f32 resident-weight estimate vs. free VRAM, and which attention
+//! path the architecture takes) without loading a single tensor.
 //!
 //! Exit codes (mirroring `reflex check`'s 0/1/2 contract, and using
 //! `std::process::exit` directly rather than `reflex_engine::fast_exit` for
@@ -37,7 +41,7 @@
 //! `REFLEX_DOCTOR_*` key=value text -- see `reflex_engine::cli_output`'s doc
 //! comment for the exact shapes.
 
-use reflex_engine::{aot, diagnostics, energy};
+use reflex_engine::{aot, diagnostics, energy, preflight};
 
 /// Build-time constants `build.rs` already exposes crate-wide (see
 /// `src/diagnostics.rs`'s `COMPILED_ARCH`/`src/aot.rs`'s `KERNEL_FORMAT` --
@@ -90,23 +94,38 @@ fn print_check(json: bool, check: &Check) {
 
 pub fn run(args: Vec<String>) {
     let mut json = false;
-    for arg in &args {
+    let mut model_path: Option<String> = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
         match arg.as_str() {
             "--json" => json = true,
+            "--model" => match it.next() {
+                Some(p) => model_path = Some(p.clone()),
+                None => {
+                    eprintln!("usage: reflex doctor [--json] [--model <path-to-gguf>]\n--model requires a path");
+                    std::process::exit(2);
+                }
+            },
             other => {
-                eprintln!("usage: reflex doctor [--json]\nunexpected argument: {other}");
+                eprintln!(
+                    "usage: reflex doctor [--json] [--model <path-to-gguf>]\nunexpected argument: {other}"
+                );
                 std::process::exit(2);
             }
         }
     }
 
     let mut checks: Vec<Check> = Vec::new();
+    let mut gpu = None;
 
     let device = match diagnostics::init_device_with_diagnostics(0) {
         Ok(device) => {
-            let detail = diagnostics::probe(&device)
+            let probed = diagnostics::probe(&device);
+            let detail = probed
+                .as_ref()
                 .map(|diag| diag.to_string())
                 .unwrap_or_else(|e| e.to_string());
+            gpu = probed.ok();
             checks.push(Check {
                 name: "gpu_probe",
                 status: Status::Pass,
@@ -234,6 +253,97 @@ pub fn run(args: Vec<String>) {
             status: Status::Warn,
             detail: reason.to_string(),
         }),
+    }
+
+    if let Some(path) = &model_path {
+        match preflight::inspect_path(path) {
+            Ok(report) => {
+                checks.push(Check {
+                    name: "gguf_preflight",
+                    status: Status::Pass,
+                    detail: format!(
+                        "architecture={} kind={} tensors={} context_length={:?} quant={}",
+                        report.architecture,
+                        report.kind,
+                        report.tensor_count,
+                        report.context_length,
+                        report.quant_summary()
+                    ),
+                });
+                checks.push(Check {
+                    name: "model_quant",
+                    status: Status::Pass,
+                    detail: format!(
+                        "{} tensor types: {}",
+                        report.quant_counts.len(),
+                        report.quant_summary()
+                    ),
+                });
+                let notes = report.notes.join("; ");
+                checks.push(Check {
+                    name: "model_notes",
+                    status: Status::Pass,
+                    detail: notes,
+                });
+                let attention_status = if report.attention.contains("online fallback") {
+                    Status::Warn
+                } else {
+                    Status::Pass
+                };
+                checks.push(Check {
+                    name: "attention_path",
+                    status: attention_status,
+                    detail: report.attention.clone(),
+                });
+                if let Some(gpu) = &gpu {
+                    let f16 = report.resident_f16_bytes;
+                    let f32_bytes = report.resident_f32_bytes;
+                    let (status, detail) = if f16 > gpu.vram_total_bytes as u64 {
+                        (
+                            Status::Fail,
+                            format!(
+                                "f16 resident weights need {} MiB but the GPU has {} MiB total; \
+                                 this file cannot fit (f32 would need {} MiB)",
+                                f16 / (1024 * 1024),
+                                gpu.vram_total_bytes / (1024 * 1024),
+                                f32_bytes / (1024 * 1024)
+                            ),
+                        )
+                    } else if f16 > gpu.vram_free_bytes as u64 {
+                        (
+                            Status::Warn,
+                            format!(
+                                "f16 resident weights need {} MiB but only {} MiB is free right now \
+                                 ({} MiB total); close other GPU work",
+                                f16 / (1024 * 1024),
+                                gpu.vram_free_bytes / (1024 * 1024),
+                                gpu.vram_total_bytes / (1024 * 1024)
+                            ),
+                        )
+                    } else {
+                        (
+                            Status::Pass,
+                            format!(
+                                "f16 resident weights ~{} MiB fit in {} MiB free (f32 would need ~{} MiB)",
+                                f16 / (1024 * 1024),
+                                gpu.vram_free_bytes / (1024 * 1024),
+                                f32_bytes / (1024 * 1024)
+                            ),
+                        )
+                    };
+                    checks.push(Check {
+                        name: "model_vram_fit",
+                        status,
+                        detail,
+                    });
+                }
+            }
+            Err(e) => checks.push(Check {
+                name: "gguf_preflight",
+                status: Status::Fail,
+                detail: e.to_string(),
+            }),
+        }
     }
 
     for check in &checks {
