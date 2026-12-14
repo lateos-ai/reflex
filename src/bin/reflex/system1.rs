@@ -8,7 +8,14 @@
 //! different prompts or runs -- see `Model::system1_evaluate`'s doc comment.
 //!
 //! Usage: `reflex system1 <path-to-gguf> <prompt> --candidate <text>
-//! [--candidate <text> ...] [--temperature T] [--lora <adapter.gguf>] [--json]`
+//! [--candidate <text> ...] [--temperature T] [--lora <adapter.gguf>] [--json]
+//! [--json-schema <file> | --regex <pattern>]
+//! [--save-state <file> | --load-state <file>]
+//! [--signing-key <der> [--attestation-out <file>] [--audit-log <file>]]`
+//!
+//! Candidate constraints filter the candidate list to full matches (a
+//! constrained request with no matching candidate is an error), rather than
+//! masking logits. `--signing-key` needs `--features attestation`.
 //!
 //! `--json` (needs `cargo build --features json-output`) prints each result
 //! as one line of JSON instead of the plain `REFLEX_*_OK key=value` text --
@@ -83,6 +90,13 @@ pub fn run(args: Vec<String>) {
     let mut temperature: f32 = 1.0;
     let mut lora_path: Option<String> = None;
     let mut weights_flag: Option<String> = None;
+    let mut load_state: Option<String> = None;
+    let mut save_state: Option<String> = None;
+    let mut json_schema_path: Option<String> = None;
+    let mut regex_pattern: Option<String> = None;
+    let mut signing_key: Option<String> = None;
+    let mut attestation_out: Option<String> = None;
+    let mut audit_log: Option<String> = None;
     let mut json = false;
 
     let mut args = args.into_iter();
@@ -91,6 +105,25 @@ pub fn run(args: Vec<String>) {
             "--json" => json = true,
             "--candidate" => candidate_texts.push(args.next().expect("--candidate requires text")),
             "--lora" => lora_path = Some(args.next().expect("--lora requires a file path")),
+            "--load-state" => {
+                load_state = Some(args.next().expect("--load-state requires a file path"))
+            }
+            "--save-state" => {
+                save_state = Some(args.next().expect("--save-state requires a file path"))
+            }
+            "--json-schema" => {
+                json_schema_path = Some(args.next().expect("--json-schema requires a file path"))
+            }
+            "--regex" => regex_pattern = Some(args.next().expect("--regex requires a pattern")),
+            "--signing-key" => {
+                signing_key = Some(args.next().expect("--signing-key requires a key path"))
+            }
+            "--attestation-out" => {
+                attestation_out = Some(args.next().expect("--attestation-out requires a file path"))
+            }
+            "--audit-log" => {
+                audit_log = Some(args.next().expect("--audit-log requires a file path"))
+            }
             "--weights" => {
                 weights_flag = Some(args.next().expect("--weights requires `f16` or `f32`"))
             }
@@ -108,16 +141,37 @@ pub fn run(args: Vec<String>) {
     let gguf_path = gguf_path.unwrap_or_else(|| {
         panic!(
             "usage: reflex system1 <path-to-gguf> <prompt> --candidate <text> [--candidate <text> ...] \
-             [--temperature T] [--lora <adapter.gguf>] [--weights f16|f32]"
+             [--temperature T] [--lora <adapter.gguf>] [--weights f16|f32] \
+             [--json-schema <file> | --regex <pattern>] \
+             [--save-state <file> | --load-state <file>] \
+             [--signing-key <der> [--attestation-out <file>] [--audit-log <file>]]"
         )
     });
     let prompt = prompt.unwrap_or_else(|| panic!("a prompt is required"));
     if candidate_texts.is_empty() {
         panic!("at least one --candidate is required");
     }
+    if load_state.is_some() && save_state.is_some() {
+        panic!("--load-state and --save-state cannot be combined in the same run");
+    }
+    if json_schema_path.is_some() && regex_pattern.is_some() {
+        panic!("--json-schema and --regex are mutually exclusive constraints");
+    }
+    if (attestation_out.is_some() || audit_log.is_some()) && signing_key.is_none() {
+        panic!("--attestation-out/--audit-log require --signing-key");
+    }
+    if signing_key.is_some() {
+        #[cfg(not(feature = "attestation"))]
+        panic!(
+            "--signing-key/--attestation-out/--audit-log require a binary built with \
+             `cargo build --features attestation`"
+        );
+    }
 
     let file =
         GgufFile::open(&gguf_path).unwrap_or_else(|e| panic!("failed to open {gguf_path}: {e}"));
+    reflex_engine::preflight::inspect(&file)
+        .unwrap_or_else(|e| panic!("cannot run {gguf_path}: {e}"));
     let gguf_open_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let e_gguf_open = sampler.measure();
     let device = diagnostics::init_device_with_diagnostics(0).unwrap_or_else(|e| panic!("{e}"));
@@ -147,14 +201,163 @@ pub fn run(args: Vec<String>) {
         print_lora_ok(json, lora_path, applied);
     }
 
+    let schema = if let Some(path) = &json_schema_path {
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| crate::fail(&format!("failed to read --json-schema {path}"), e));
+        Some(
+            model
+                .compile_json_schema(&text)
+                .unwrap_or_else(|e| crate::fail("invalid --json-schema", e)),
+        )
+    } else {
+        None
+    };
+    let regex = regex_pattern.as_ref().map(|pattern| {
+        model
+            .compile_regex(pattern)
+            .unwrap_or_else(|e| crate::fail("invalid --regex", e))
+    });
+    let original_candidates = candidate_texts.len();
+    candidate_texts.retain(|text| {
+        schema.as_ref().is_none_or(|s| s.accepts(text))
+            && regex.as_ref().is_none_or(|r| r.accepts(text))
+    });
+    if candidate_texts.len() != original_candidates {
+        eprintln!(
+            "constraint filtered candidates: {} kept, {} removed",
+            candidate_texts.len(),
+            original_candidates - candidate_texts.len()
+        );
+    }
+    if candidate_texts.is_empty() {
+        crate::fail(
+            "no candidates satisfy the constraint",
+            "every --candidate was rejected by the --json-schema/--regex constraint",
+        );
+    }
+
+    if let Some(path) = &save_state {
+        let model_sha = reflex_engine::snapshot::file_sha256(&gguf_path)
+            .unwrap_or_else(|e| crate::fail("failed to hash the model file", e));
+        let (_token_ids, _text, state, _) = model
+            .generate_pin_prefix(
+                &prompt,
+                reflex_engine::model::Resume::Fresh,
+                &reflex_engine::sampling::SamplingParams::default(),
+                |_logits| {},
+                |_id, _text| {},
+            )
+            .unwrap_or_else(|e| crate::fail("--save-state failed", e));
+        let prompt_ids = model
+            .encode_prompt_ids(&prompt)
+            .unwrap_or_else(|e| crate::fail("--save-state failed", e));
+        let dtype = model.kv_cache_dtype();
+        let cache = model
+            .download_prefix_as(&state, dtype)
+            .unwrap_or_else(|e| crate::fail("--save-state failed", e));
+        let (seq_len, num_layers) = cache.shape();
+        drop(state);
+        let header = reflex_engine::snapshot::SnapshotHeader {
+            arch: model.architecture_kind().as_str().to_string(),
+            quant: model.weights_dtype().as_str().to_string(),
+            model_sha256: model_sha,
+            prefix_text: prompt.clone(),
+            token_ids: prompt_ids.clone(),
+        };
+        reflex_engine::snapshot::save(path, &header, &cache)
+            .unwrap_or_else(|e| crate::fail("failed to save state", e));
+        println!(
+            "REFLEX_SYSTEM1_STATE_SAVE_OK path={path:?} seq_len={seq_len} num_layers={num_layers} tokens={} model_sha256={}",
+            prompt_ids.len(),
+            reflex_engine::sha256::to_hex(&model_sha),
+        );
+    }
+
     let candidates: Vec<System1Candidate> = candidate_texts
         .iter()
         .map(|text| System1Candidate { text: text.clone() })
         .collect();
-    let response = model
-        .system1_evaluate(&prompt, &candidates, temperature)
-        .unwrap_or_else(|e| crate::fail("system1_evaluate failed", e));
+    let loaded = if let Some(path) = &load_state {
+        let model_sha = reflex_engine::snapshot::file_sha256(&gguf_path)
+            .unwrap_or_else(|e| crate::fail("failed to hash the model file", e));
+        let snapshot = reflex_engine::snapshot::load(path)
+            .unwrap_or_else(|e| crate::fail("failed to load state", e));
+        snapshot
+            .validate_for(&model, &model_sha)
+            .unwrap_or_else(|e| crate::fail("state file rejected", e));
+        eprintln!(
+            "loaded state: {} prompt tokens, arch={}, quant={}",
+            snapshot.header.token_ids.len(),
+            snapshot.header.arch,
+            snapshot.header.quant,
+        );
+        Some(snapshot.kv)
+    } else {
+        None
+    };
+    let (response, _copy_ms) = match &loaded {
+        Some(kv) => model
+            .system1_evaluate_resumed(
+                &prompt,
+                reflex_engine::model::Resume::File(kv),
+                &candidates,
+                temperature,
+            )
+            .unwrap_or_else(|e| crate::fail("system1_evaluate failed", e)),
+        None => (
+            model
+                .system1_evaluate(&prompt, &candidates, temperature)
+                .unwrap_or_else(|e| crate::fail("system1_evaluate failed", e)),
+            None,
+        ),
+    };
     let prompt_eval_ms = t0.elapsed().as_secs_f64() * 1000.0 - model_ready_ms;
+
+    #[cfg(feature = "attestation")]
+    if let Some(key_path) = &signing_key {
+        let key = reflex_engine::attestation::SigningKey::from_file(key_path)
+            .unwrap_or_else(|e| crate::fail("failed to load signing key", e));
+        let model_sha = reflex_engine::snapshot::file_sha256(&gguf_path)
+            .unwrap_or_else(|e| crate::fail("failed to hash the model file", e));
+        let token_ids: Vec<u32> = response
+            .results
+            .iter()
+            .flat_map(|r| r.token_ids.iter().copied())
+            .collect();
+        let text = response
+            .results
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let record = reflex_engine::attestation::sign(
+            &reflex_engine::attestation::AttestationInput {
+                kind: reflex_engine::attestation::AttestationKind::System1,
+                model_sha256: model_sha,
+                prompt: &prompt,
+                token_ids: &token_ids,
+                text: &text,
+                request_id: None,
+            },
+            &key,
+        );
+        reflex_engine::attestation::write_outputs(
+            &record,
+            attestation_out.as_deref(),
+            audit_log.as_deref(),
+        )
+        .unwrap_or_else(|e| crate::fail("failed to write attestation", e));
+        if attestation_out.is_none() && audit_log.is_none() {
+            println!("REFLEX_ATTESTATION {record}");
+        } else {
+            println!(
+                "REFLEX_ATTESTATION_OK key_id={} attestation_out={:?} audit_log={:?}",
+                key.key_id(),
+                attestation_out,
+                audit_log
+            );
+        }
+    }
 
     for (idx, (result, &probability)) in response
         .results

@@ -17,6 +17,14 @@ as without them. Nothing here runs on the engine's cold-start path.
 
 The Hub options are described in [.runpod/README.md](../../.runpod/README.md#compliance-records-and-audit-log).
 
+The engine itself has a lower-level pair of these, for hosts that don't run the Hub
+worker: `reflex generate/system1 --signing-key <pkcs8-der>` (built with
+`--features attestation`) writes an Ed25519-signed canonical record of the model digest,
+prompt, token ids, output hash and timestamp, and appends it to `--audit-log` when
+given. The OpenAI sidecar mirrors it with `REFLEX_ATTESTATION_KEY` and
+`REFLEX_AUDIT_LOG`. Both are off by default. Format and verification:
+[reference.md's "Attestations and audit logs"](../reference.md#attestations-and-audit-logs).
+
 Templates and statements for deployers:
 
 - [model-card-template.md](model-card-template.md): a model card to fill in. The Hub

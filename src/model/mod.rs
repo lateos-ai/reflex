@@ -90,6 +90,7 @@ mod loading;
 mod mla;
 mod prefill_profile;
 mod prefix;
+pub mod preflight;
 
 use self::config::*;
 pub use self::config::{parse_model_config, LayerConfig, MoeMetaConfig, RopeType};
@@ -393,6 +394,19 @@ pub enum ArchitectureKind {
     GraniteHybrid,
 }
 
+impl ArchitectureKind {
+    /// Stable identifier used in snapshots and diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ArchitectureKind::Dense => "dense",
+            ArchitectureKind::Hybrid => "hybrid",
+            ArchitectureKind::Mla => "mla",
+            ArchitectureKind::Gemma4 => "gemma4",
+            ArchitectureKind::GraniteHybrid => "granitehybrid",
+        }
+    }
+}
+
 /// One candidate continuation to score against a shared prompt, for
 /// [`Model::system1_evaluate`]. `text` is tokenized as `prompt + text` and
 /// diffed against `encode(prompt)` -- never tokenized standalone (see
@@ -455,6 +469,12 @@ impl Model {
         Ok(self.tokenizer.encode(prompt)?.len())
     }
 
+    /// The ids `prompt` encodes to (BOS not included), for snapshot validation
+    /// and callers that must record exactly what a state was built from.
+    pub fn encode_prompt_ids(&self, prompt: &str) -> Result<Vec<u32>, ReflexError> {
+        self.tokenizer.encode(prompt)
+    }
+
     /// The ids `prompt` encodes to as a fresh prompt (BOS not included).
     #[cfg(all(test, feature = "ipc"))]
     pub(crate) fn encode_prompt(&self, prompt: &str) -> Result<Vec<u32>, ReflexError> {
@@ -490,6 +510,18 @@ impl Model {
         Ok(Arc::new(schema))
     }
 
+    /// Compiles a regular expression (see [`crate::grammar::RegexSchema`]) for
+    /// generation. Errs with `InvalidInput` on syntax outside the supported
+    /// subset or a tokenizer that can't end a constrained value.
+    pub fn compile_regex(
+        &self,
+        text: &str,
+    ) -> Result<Arc<crate::grammar::RegexSchema>, ReflexError> {
+        let regex = crate::grammar::RegexSchema::compile(text)?;
+        regex.check_tokenizer(&self.tokenizer)?;
+        Ok(Arc::new(regex))
+    }
+
     /// Time spent building the `json_schema` vocabulary index and its trie node
     /// count, or `None` if no constrained request has built it yet.
     pub fn grammar_index_stats(&self) -> Option<(f64, usize)> {
@@ -504,24 +536,33 @@ impl Model {
         &'a self,
         sampling: &'a SamplingParams,
     ) -> Result<crate::sampling::TokenPicker<'a>, ReflexError> {
-        let constraint = match &sampling.json_schema {
-            None => None,
-            Some(schema) => {
-                let mut built = false;
-                let index = self.grammar_index.get_or_init(|| {
-                    built = true;
-                    crate::grammar::TokenIndex::build(&self.tokenizer)
-                });
-                // `REFLEX_GRAMMAR_PROFILE=1`: the build isn't in `mask_ms_total`.
-                if built && std::env::var("REFLEX_GRAMMAR_PROFILE").is_ok_and(|v| v == "1") {
-                    eprintln!(
-                        "REFLEX_GRAMMAR_PROFILE index_build_ms={:.3} nodes={}",
-                        index.build_ms,
-                        index.node_count()
-                    );
-                }
-                Some(crate::grammar::Constrained::new(schema, index)?)
+        if sampling.json_schema.is_some() && sampling.regex.is_some() {
+            return Err(crate::reflex_err!(
+                InvalidInput,
+                "json_schema and regex are mutually exclusive constraints"
+            ));
+        }
+        let constraint = if sampling.json_schema.is_none() && sampling.regex.is_none() {
+            None
+        } else {
+            let mut built = false;
+            let index = self.grammar_index.get_or_init(|| {
+                built = true;
+                crate::grammar::TokenIndex::build(&self.tokenizer)
+            });
+            // `REFLEX_GRAMMAR_PROFILE=1`: the build isn't in `mask_ms_total`.
+            if built && std::env::var("REFLEX_GRAMMAR_PROFILE").is_ok_and(|v| v == "1") {
+                eprintln!(
+                    "REFLEX_GRAMMAR_PROFILE index_build_ms={:.3} nodes={}",
+                    index.build_ms,
+                    index.node_count()
+                );
             }
+            Some(match (&sampling.json_schema, &sampling.regex) {
+                (Some(schema), None) => crate::grammar::Constrained::new(schema, index)?,
+                (None, Some(regex)) => crate::grammar::Constrained::new_regex(regex, index)?,
+                _ => unreachable!("checked above"),
+            })
         };
         Ok(crate::sampling::TokenPicker::new(
             sampling,

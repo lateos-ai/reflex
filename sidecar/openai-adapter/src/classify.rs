@@ -14,7 +14,7 @@
 //! word or a colon. A label's score sums raw logits over its tokens, so labels of
 //! different token lengths aren't comparable; the response says so in `warning`.
 
-use crate::openai::RawMessage;
+use crate::openai::{ipc_json_schema, RawMessage, ResponseFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -41,6 +41,11 @@ pub struct ClassifyRequest {
     /// flattens them. Changes no label's rank.
     #[serde(default)]
     pub temperature: Option<f32>,
+    /// The same `response_format` as `/v1/chat/completions`: `text` (default),
+    /// `json_object`, or `json_schema`. A constrained request keeps only labels
+    /// that are complete matches; if none are, the engine returns a 400.
+    #[serde(default)]
+    pub response_format: Option<ResponseFormat>,
 }
 
 /// Where the prompt comes from, after [`validate`].
@@ -78,6 +83,7 @@ pub fn validate(req: &ClassifyRequest) -> Result<PromptSource<'_>, String> {
             return Err(format!("`temperature` must be a positive number, got {t}"));
         }
     }
+    let _ = ipc_json_schema(req.response_format.as_ref())?;
     Ok(source)
 }
 
@@ -89,12 +95,22 @@ pub fn request_bytes(prompt: &str, labels: &[String]) -> usize {
 }
 
 /// The IPC request line's JSON: non-empty `candidates` selects System1 scoring in
-/// `src/ipc.rs`.
-pub fn ipc_request(prompt: &str, req: &ClassifyRequest) -> Value {
-    serde_json::json!({
-        "prompt": prompt,
-        "candidates": req.labels,
-        "temperature": req.temperature.unwrap_or(1.0),
+/// `src/ipc.rs`. A `response_format` becomes the engine's `json_schema`, which
+/// filters labels there (the engine validates the schema against its tokenizer).
+pub fn ipc_request(prompt: &str, req: &ClassifyRequest) -> Result<Value, String> {
+    let schema = ipc_json_schema(req.response_format.as_ref())?;
+    Ok(match schema {
+        Some(schema) => serde_json::json!({
+            "prompt": prompt,
+            "candidates": req.labels,
+            "temperature": req.temperature.unwrap_or(1.0),
+            "json_schema": schema,
+        }),
+        None => serde_json::json!({
+            "prompt": prompt,
+            "candidates": req.labels,
+            "temperature": req.temperature.unwrap_or(1.0),
+        }),
     })
 }
 
@@ -245,7 +261,7 @@ mod tests {
     #[test]
     fn ipc_request_sends_labels_as_candidates() {
         let r = req(serde_json::json!({"prompt": "Q:", "labels": [" yes", " no"]}));
-        let v = ipc_request("Q:", &r);
+        let v = ipc_request("Q:", &r).unwrap();
         assert_eq!(v["candidates"], serde_json::json!([" yes", " no"]));
         assert_eq!(v["temperature"], 1.0);
         assert!(v.get("stream").is_none() && v.get("max_tokens").is_none());
@@ -260,9 +276,29 @@ mod tests {
             "candidates": [" b"], "timings": true, "json_schema": {"type": "object"},
         }));
         assert_eq!(
-            serde_json::to_string(&ipc_request("Q:", &r)).unwrap(),
+            serde_json::to_string(&ipc_request("Q:", &r).unwrap()).unwrap(),
             r#"{"candidates":[" a"],"prompt":"Q:","temperature":1.0}"#
         );
+    }
+
+    #[test]
+    fn response_format_becomes_the_engine_json_schema() {
+        let r = req(serde_json::json!({
+            "prompt": "Q:", "labels": [" yes", " no"],
+            "response_format": {"type": "json_object"}
+        }));
+        let v = ipc_request("Q:", &r).unwrap();
+        assert_eq!(v["json_schema"], serde_json::json!({"type": "object"}));
+    }
+
+    #[test]
+    fn invalid_response_format_is_rejected() {
+        let r = req(serde_json::json!({
+            "prompt": "Q:", "labels": [" yes"],
+            "response_format": {"type": "json_schema"}
+        }));
+        assert!(validate(&r).unwrap_err().contains("schema is required"));
+        assert!(ipc_request("Q:", &r).is_err());
     }
 
     #[test]

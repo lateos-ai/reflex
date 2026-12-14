@@ -49,12 +49,25 @@ cargo build --release
 # Prove the AOT kernel pipeline works on your GPU:
 cargo run --release --bin reflex -- smoke
 
+# Check the toolchain and a GGUF's host-side compatibility before any CUDA init:
+cargo run --release --bin reflex -- doctor --model model.gguf
+
 # Score candidate answers in one forward pass:
 cargo run --release --bin reflex -- system1 model.gguf "The capital of France is" \
   --candidate " Paris" --candidate " London"
 
 # Generate text:
 cargo run --release --bin reflex -- generate model.gguf "Once upon a time" --max-tokens 32
+
+# Save a reusable KV prefix, then resume from it (caller-owned file):
+cargo run --release --bin reflex -- generate model.gguf "You are a careful assistant." \
+  --save-state prefix.rflxsn --max-tokens 1
+cargo run --release --bin reflex -- generate model.gguf "Summarize this." \
+  --load-state prefix.rflxsn --max-tokens 64
+
+# Constrain output to a full-match regex or a JSON Schema:
+cargo run --release --bin reflex -- generate model.gguf "Reply with a date:" \
+  --regex '\d{4}-\d{2}-\d{2}'
 
 # Embed text with an embedding model (Nemotron-3.5-Embed):
 cargo run --release --bin reflex -- embed nemotron-embed.gguf "query: What is NeMo?"
@@ -214,6 +227,10 @@ responses are unchanged):
   `scripts/compliance-bundle.sh`. The Runpod Hub image ships them.
 - **Model provenance:** `reflex model-info <gguf> [--sha256] [--json]` prints a GGUF's
   license, source, architecture, quantization and sha256, no GPU needed.
+- **Engine attestations:** `reflex generate/system1 --signing-key <pkcs8-der>` (built
+  with `--features attestation`) writes an Ed25519-signed, canonical JSON record of the
+  model digest, prompt, token ids, output hash and timestamp; `--attestation-out` and
+  `--audit-log` name where it goes. No key, no record.
 - **Runpod Hub worker:** `COMPLIANCE=on` adds an attestation (model sha256 and license,
   engine version, GPU, wall time, and token counts for chat and embedding jobs) to
   every response, plus a report job that returns the SBOMs and a model card.
@@ -251,6 +268,11 @@ The reasoning, and what the engine may grow instead:
   (corpus sources, `rag` job fields, costs)
 - [docs/compliance/](docs/compliance/README.md): opt-in compliance records (SBOMs,
   model provenance, attestation, audit log)
+- [bindings/python](bindings/python/README.md): zero-dependency ctypes bindings for the C
+  FFI (generate, System1, embed, KV snapshots)
+- [.github/workflows/release.yml](.github/workflows/release.yml): tagged releases build
+  portable PTX, per-arch cubins (sm_75/86/89/90) and a mixed-pool fatbin, each with the
+  Python bindings and C header
 - [docs/gpu-ci.md](docs/gpu-ci.md): the nightly GPU workflow
 - [CHANGELOG.md](CHANGELOG.md): what has been built, in order
 

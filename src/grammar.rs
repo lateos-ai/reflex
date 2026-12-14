@@ -1306,6 +1306,7 @@ enum Elem {
 
 /// A context-free grammar over bytes, flattened: each rule alternative is a run of
 /// [`Elem`]s ending in `End`. `root_pos` is a synthetic `[Rule(root), End]`.
+#[derive(Clone)]
 struct Grammar {
     elems: Vec<Elem>,
     classes: Vec<[u64; 4]>,
@@ -1642,13 +1643,610 @@ fn prefix8(b: &[u8]) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
+// Regex constraint
+// ---------------------------------------------------------------------------
+
+fn regex_err(msg: impl std::fmt::Display) -> ReflexError {
+    ReflexError::InvalidInput(format!("regex: {msg}"))
+}
+
+/// A validated regular expression, compiled once per request into the same
+/// byte-grammar + DFA machinery as [`JsonSchema`], so a regex constraint costs
+/// one `Constrained` and no new decoding path.
+///
+/// Supported subset: literals (UTF-8), `.`, `[...]` classes with ranges and
+/// `^` negation, `\d \D \w \W \s \S`, `\n \r \t \f \v \0 \\ \xHH \uXXXX`,
+/// grouping `(...)`/`(?:...)`, alternation `|`, and the quantifiers
+/// `* + ? {m} {m,} {m,n}` (bounds up to 1000). Anchors are accepted at the
+/// start/end but full-match semantics are always used, so they are no-ops.
+/// Backreferences, lookaround, named groups and `\b` are rejected rather than
+/// silently mis-matched.
+///
+/// Matching is over the same text bytes the tokenizer produces, and EOS is
+/// allowed whenever the text so far is a complete match; the engine does not
+/// force the shortest match, so a permissive pattern such as `a+` may keep
+/// going until the model emits EOS or `max_tokens` is reached (the result is
+/// still a full match either way).
+pub struct RegexSchema {
+    grammar: Grammar,
+    source: String,
+    mask_ns: std::sync::atomic::AtomicU64,
+}
+
+impl std::fmt::Debug for RegexSchema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegexSchema")
+            .field("pattern", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RegexSchema {
+    pub fn compile(text: &str) -> Result<RegexSchema, ReflexError> {
+        let mut parser = RegexParser {
+            bytes: text.as_bytes(),
+            pos: 0,
+            source: text,
+        };
+        let ast = parser.parse_alt()?;
+        parser.skip_ws(); // trailing unescaped whitespace is literal in regexes...
+                          // ...except that a pattern may legally end here; anything left is an
+                          // unmatched delimiter, which `parse_atom` would have consumed as a
+                          // literal, so reaching this point with input left means a stray `)`.
+        if parser.pos < parser.bytes.len() {
+            return Err(regex_err(format!(
+                "unexpected {:?} at byte {}",
+                parser.bytes[parser.pos] as char, parser.pos
+            )));
+        }
+        let mut builder = Builder::default();
+        let root = ast.compile(&mut builder)?;
+        let grammar = builder.finish(root)?;
+        Ok(RegexSchema {
+            grammar,
+            source: text.to_string(),
+            mask_ns: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// Whether `text` is a complete match (full-string semantics).
+    pub fn accepts(&self, text: &str) -> bool {
+        let (mut dfa, mut state) = Dfa::new(self.grammar.clone());
+        for &b in text.as_bytes() {
+            state = dfa.step(state, b);
+            if state == DEAD {
+                return false;
+            }
+        }
+        dfa.accepting[state as usize]
+    }
+
+    /// The original pattern.
+    pub fn pattern(&self) -> &str {
+        &self.source
+    }
+
+    /// Compile-time check hook, parallel to [`JsonSchema::check_tokenizer`].
+    /// Every byte literal can be produced by any byte-capable tokenizer, so
+    /// this only verifies an EOS token exists (checked again by `Constrained`).
+    pub fn check_tokenizer(&self, tok: &Tokenizer) -> Result<(), ReflexError> {
+        if tok.eos_token_id.is_none() {
+            return Err(regex_err(
+                "this model's tokenizer has no EOS token, so a constrained value can't end",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn mask_ms_total(&self) -> f64 {
+        self.mask_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0
+    }
+}
+
+/// A literal byte string as a regex node: one class for one byte, a sequence
+/// for a multi-byte UTF-8 character (the tokenizer emits its bytes in order).
+fn bytes_to_re(bytes: Vec<u8>) -> Re {
+    match bytes.len() {
+        1 => Re::Class(vec![(bytes[0], bytes[0])]),
+        _ => Re::Seq(bytes.into_iter().map(|b| Re::Class(vec![(b, b)])).collect()),
+    }
+}
+
+enum Re {
+    Empty,
+    Class(Vec<(u8, u8)>),
+    Seq(Vec<Re>),
+    Alt(Vec<Re>),
+    Star(Box<Re>),
+    Plus(Box<Re>),
+    Opt(Box<Re>),
+    Repeat(Box<Re>, usize, Option<usize>),
+}
+
+impl Re {
+    fn nullable(&self) -> bool {
+        match self {
+            Re::Empty | Re::Star(_) | Re::Opt(_) => true,
+            Re::Class(_) => false,
+            Re::Seq(xs) => xs.iter().all(Re::nullable),
+            Re::Alt(xs) => xs.iter().any(Re::nullable),
+            Re::Plus(x) => x.nullable(),
+            Re::Repeat(x, min, _) => *min == 0 || x.nullable(),
+        }
+    }
+
+    fn compile(&self, b: &mut Builder) -> Result<u32, ReflexError> {
+        Ok(match self {
+            Re::Empty => b.rule(vec![vec![]]),
+            Re::Class(ranges) => {
+                let class = b.class(ranges);
+                b.rule(vec![vec![class]])
+            }
+            Re::Seq(xs) => {
+                let ids = xs
+                    .iter()
+                    .map(|x| x.compile(b))
+                    .collect::<Result<Vec<_>, _>>()?;
+                b.rule(vec![ids.into_iter().map(Sym::Rule).collect()])
+            }
+            Re::Alt(xs) => {
+                let ids = xs
+                    .iter()
+                    .map(|x| x.compile(b))
+                    .collect::<Result<Vec<_>, _>>()?;
+                b.rule(ids.into_iter().map(|id| vec![Sym::Rule(id)]).collect())
+            }
+            Re::Star(x) => {
+                if x.nullable() {
+                    return Err(regex_err(
+                        "a repeated group that can match empty (`(a?)*`) is not supported",
+                    ));
+                }
+                let body = x.compile(b)?;
+                let r = b.reserve();
+                b.define(r, vec![vec![], vec![Sym::Rule(body), Sym::Rule(r)]]);
+                r
+            }
+            Re::Plus(x) => {
+                if x.nullable() {
+                    return Err(regex_err(
+                        "a repeated group that can match empty (`(a?)+`) is not supported",
+                    ));
+                }
+                let body = x.compile(b)?;
+                let r = b.reserve();
+                b.define(
+                    r,
+                    vec![vec![Sym::Rule(body), Sym::Rule(r)], vec![Sym::Rule(body)]],
+                );
+                r
+            }
+            Re::Opt(x) => {
+                let body = x.compile(b)?;
+                b.rule(vec![vec![], vec![Sym::Rule(body)]])
+            }
+            Re::Repeat(x, min, max) => {
+                let mut parts: Vec<Re> = Vec::new();
+                for _ in 0..*min {
+                    parts.push(x.as_ref().clone());
+                }
+                match max {
+                    None => parts.push(Re::Star(x.clone())),
+                    Some(n) => {
+                        for _ in *min..*n {
+                            parts.push(Re::Opt(x.clone()));
+                        }
+                    }
+                }
+                Re::Seq(parts).compile(b)?
+            }
+        })
+    }
+}
+
+impl Clone for Re {
+    fn clone(&self) -> Self {
+        match self {
+            Re::Empty => Re::Empty,
+            Re::Class(r) => Re::Class(r.clone()),
+            Re::Seq(xs) => Re::Seq(xs.clone()),
+            Re::Alt(xs) => Re::Alt(xs.clone()),
+            Re::Star(x) => Re::Star(x.clone()),
+            Re::Plus(x) => Re::Plus(x.clone()),
+            Re::Opt(x) => Re::Opt(x.clone()),
+            Re::Repeat(x, a, b) => Re::Repeat(x.clone(), *a, *b),
+        }
+    }
+}
+
+const MAX_REGEX_REPEAT: usize = 1000;
+
+struct RegexParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    source: &'a str,
+}
+
+impl<'a> RegexParser<'a> {
+    /// Trailing unescaped whitespace is a literal in a regex, so `skip_ws` only
+    /// exists for the caller's sanity comment; it intentionally does nothing.
+    fn skip_ws(&mut self) {}
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn eat(&mut self, b: u8) -> bool {
+        if self.peek() == Some(b) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_alt(&mut self) -> Result<Re, ReflexError> {
+        let mut alts = vec![self.parse_seq()?];
+        while self.eat(b'|') {
+            alts.push(self.parse_seq()?);
+        }
+        Ok(if alts.len() == 1 {
+            alts.pop().expect("one alternative")
+        } else {
+            Re::Alt(alts)
+        })
+    }
+
+    fn parse_seq(&mut self) -> Result<Re, ReflexError> {
+        let mut parts = Vec::new();
+        while let Some(b) = self.peek() {
+            if b == b'|' || b == b')' {
+                break;
+            }
+            let atom = self.parse_atom()?;
+            let atom = self.parse_quantifier(atom)?;
+            parts.push(atom);
+        }
+        Ok(match parts.len() {
+            0 => Re::Empty,
+            1 => parts.pop().expect("one part"),
+            _ => Re::Seq(parts),
+        })
+    }
+
+    fn parse_quantifier(&mut self, atom: Re) -> Result<Re, ReflexError> {
+        match self.peek() {
+            Some(b'*') => {
+                self.pos += 1;
+                Ok(Re::Star(Box::new(atom)))
+            }
+            Some(b'+') => {
+                self.pos += 1;
+                Ok(Re::Plus(Box::new(atom)))
+            }
+            Some(b'?') => {
+                self.pos += 1;
+                Ok(Re::Opt(Box::new(atom)))
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                let min = self.parse_usize("repetition lower bound")?;
+                let max = if self.eat(b',') {
+                    if self.eat(b'}') {
+                        return Ok(Re::Repeat(Box::new(atom), min, None));
+                    }
+                    let n = self.parse_usize("repetition upper bound")?;
+                    self.expect(b'}')?;
+                    Some(n)
+                } else {
+                    self.expect(b'}')?;
+                    Some(min)
+                };
+                if let Some(n) = max {
+                    if n < min {
+                        return Err(regex_err(format!(
+                            "repetition bounds {{{min},{n}}} are reversed"
+                        )));
+                    }
+                    if n > MAX_REGEX_REPEAT {
+                        return Err(regex_err(format!(
+                            "repetition upper bound {n} exceeds {MAX_REGEX_REPEAT}"
+                        )));
+                    }
+                }
+                if min > MAX_REGEX_REPEAT {
+                    return Err(regex_err(format!(
+                        "repetition lower bound {min} exceeds {MAX_REGEX_REPEAT}"
+                    )));
+                }
+                Ok(Re::Repeat(Box::new(atom), min, max))
+            }
+            _ => Ok(atom),
+        }
+    }
+
+    fn parse_usize(&mut self, what: &str) -> Result<usize, ReflexError> {
+        let start = self.pos;
+        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        if start == self.pos {
+            return Err(regex_err(format!("expected {what} at byte {}", self.pos)));
+        }
+        std::str::from_utf8(&self.bytes[start..self.pos])
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| regex_err(format!("{what} is too large")))
+    }
+
+    fn expect(&mut self, b: u8) -> Result<(), ReflexError> {
+        if self.eat(b) {
+            Ok(())
+        } else {
+            Err(regex_err(format!(
+                "expected {:?} at byte {} in {:?}",
+                b as char, self.pos, self.source
+            )))
+        }
+    }
+
+    fn parse_atom(&mut self) -> Result<Re, ReflexError> {
+        let b = self
+            .peek()
+            .ok_or_else(|| regex_err("unexpected end of pattern"))?;
+        match b {
+            b'(' => {
+                self.pos += 1;
+                if self.eat(b'?') {
+                    if self.eat(b':') {
+                        // non-capturing
+                    } else {
+                        return Err(regex_err(
+                            "only `(?:...)` is supported; lookaround/named groups are not",
+                        ));
+                    }
+                }
+                let inner = self.parse_alt()?;
+                self.expect(b')')?;
+                Ok(inner)
+            }
+            b'[' => {
+                self.pos += 1;
+                self.parse_class()
+            }
+            b'.' => {
+                self.pos += 1;
+                Ok(Re::Class(vec![(0, 255)]))
+            }
+            b'^' | b'$' => {
+                self.pos += 1;
+                Ok(Re::Empty)
+            }
+            b'\\' => {
+                self.pos += 1;
+                self.parse_escape(false)
+            }
+            _ => {
+                let ch = self.parse_char()?;
+                let mut buf = [0u8; 4];
+                Ok(bytes_to_re(ch.encode_utf8(&mut buf).bytes().collect()))
+            }
+        }
+    }
+
+    fn parse_char(&mut self) -> Result<char, ReflexError> {
+        let rest = &self.source[self.pos..];
+        let ch = rest
+            .chars()
+            .next()
+            .ok_or_else(|| regex_err("unexpected end of pattern"))?;
+        if ch == '\\'
+            || ch == '('
+            || ch == ')'
+            || ch == '['
+            || ch == ']'
+            || ch == '{'
+            || ch == '}'
+            || ch == '|'
+            || ch == '*'
+            || ch == '+'
+            || ch == '?'
+        {
+            return Err(regex_err(format!(
+                "unescaped metacharacter {ch:?} at byte {}",
+                self.pos
+            )));
+        }
+        self.pos += ch.len_utf8();
+        Ok(ch)
+    }
+
+    fn parse_class(&mut self) -> Result<Re, ReflexError> {
+        let negated = self.eat(b'^');
+        let mut ranges: Vec<(u8, u8)> = Vec::new();
+        let mut first = true;
+        loop {
+            let b = self
+                .peek()
+                .ok_or_else(|| regex_err("unterminated character class"))?;
+            if b == b']' && !first {
+                self.pos += 1;
+                break;
+            }
+            first = false;
+            let item = if b == b'\\' {
+                self.pos += 1;
+                self.parse_escape(true)?
+            } else {
+                let ch = self.parse_char()?;
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                let bytes: Vec<u8> = s.bytes().collect();
+                if bytes.len() != 1 {
+                    return Err(regex_err(
+                        "non-ASCII characters in a character class are not supported",
+                    ));
+                }
+                Re::Class(vec![(bytes[0], bytes[0])])
+            };
+            match item {
+                Re::Class(mut r) if r.len() == 1 => {
+                    if self.peek() == Some(b'-')
+                        && self
+                            .bytes
+                            .get(self.pos + 1)
+                            .copied()
+                            .is_some_and(|n| n != b']')
+                    {
+                        self.pos += 1;
+                        let hi = if self.peek() == Some(b'\\') {
+                            self.pos += 1;
+                            match self.parse_escape(true)? {
+                                Re::Class(h) if h.len() == 1 => h[0].0,
+                                _ => return Err(regex_err("range end must be one byte")),
+                            }
+                        } else {
+                            let ch = self.parse_char()?;
+                            let mut buf = [0u8; 4];
+                            let s = ch.encode_utf8(&mut buf);
+                            if s.len() != 1 {
+                                return Err(regex_err("range end must be one byte"));
+                            }
+                            s.as_bytes()[0]
+                        };
+                        let lo = r.pop().expect("one byte").0;
+                        if hi < lo {
+                            return Err(regex_err(format!(
+                                "character range {lo:#04x}-{hi:#04x} is reversed"
+                            )));
+                        }
+                        ranges.push((lo, hi));
+                    } else {
+                        ranges.append(&mut r);
+                    }
+                }
+                Re::Class(mut r) => ranges.append(&mut r),
+                _ => unreachable!("escape/class returns a class"),
+            }
+        }
+        if ranges.is_empty() {
+            return Err(regex_err("empty character class"));
+        }
+        Ok(Re::Class(if negated {
+            complement(&ranges)
+        } else {
+            ranges
+        }))
+    }
+
+    fn parse_escape(&mut self, in_class: bool) -> Result<Re, ReflexError> {
+        let b = self.peek().ok_or_else(|| regex_err("trailing backslash"))?;
+        self.pos += 1;
+        let single = |b: u8| Ok::<Re, ReflexError>(Re::Class(vec![(b, b)]));
+        match b {
+            b'd' => Ok(Re::Class(vec![(b'0', b'9')])),
+            b'D' => Ok(Re::Class(complement(&[(b'0', b'9')]))),
+            b'w' => Ok(Re::Class(vec![
+                (b'0', b'9'),
+                (b'A', b'Z'),
+                (b'a', b'z'),
+                (b'_', b'_'),
+            ])),
+            b'W' => Ok(Re::Class(complement(&[
+                (b'0', b'9'),
+                (b'A', b'Z'),
+                (b'a', b'z'),
+                (b'_', b'_'),
+            ]))),
+            b's' => Ok(Re::Class(WS_RANGES.to_vec())),
+            b'S' => Ok(Re::Class(complement(WS_RANGES))),
+            b'n' => single(b'\n'),
+            b'r' => single(b'\r'),
+            b't' => single(b'\t'),
+            b'f' => single(0x0c),
+            b'v' => single(0x0b),
+            b'0' => single(0),
+            b'x' => {
+                let hi = self.hex_digit()?;
+                let lo = self.hex_digit()?;
+                single((hi << 4) | lo)
+            }
+            b'u' => {
+                let ch = if self.eat(b'{') {
+                    let start = self.pos;
+                    while self.peek().is_some_and(|b| b.is_ascii_hexdigit()) {
+                        self.pos += 1;
+                    }
+                    let s = std::str::from_utf8(&self.bytes[start..self.pos])
+                        .map_err(|_| regex_err("bad \\u{...}"))?;
+                    self.expect(b'}')?;
+                    u32::from_str_radix(s, 16).ok()
+                } else {
+                    let mut v = 0u32;
+                    for _ in 0..4 {
+                        v = (v << 4) | self.hex_digit()? as u32;
+                    }
+                    Some(v)
+                };
+                let ch = ch
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| regex_err("invalid Unicode escape"))?;
+                let mut buf = [0u8; 4];
+                Ok(bytes_to_re(ch.encode_utf8(&mut buf).bytes().collect()))
+            }
+            b'b' if in_class => single(0x08),
+            b'b' => Err(regex_err("word boundaries (\\b) are not supported")),
+            b'B' => Err(regex_err("word boundaries (\\B) are not supported")),
+            other if other.is_ascii_alphanumeric() => {
+                Err(regex_err(format!("unsupported escape \\{}", other as char)))
+            }
+            other => single(other),
+        }
+    }
+
+    fn hex_digit(&mut self) -> Result<u8, ReflexError> {
+        let b = self
+            .peek()
+            .ok_or_else(|| regex_err("truncated hex escape"))?;
+        self.pos += 1;
+        (b as char)
+            .to_digit(16)
+            .map(|d| d as u8)
+            .ok_or_else(|| regex_err(format!("bad hex digit {:?}", b as char)))
+    }
+}
+
+const WS_RANGES: &[(u8, u8)] = &[(b' ', b' '), (b'\t', b'\t'), (b'\n', b'\n'), (b'\r', b'\r')];
+
+fn complement(ranges: &[(u8, u8)]) -> Vec<(u8, u8)> {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    let mut out = Vec::new();
+    let mut next = 0u16;
+    for &(lo, hi) in &sorted {
+        if lo as u16 > next {
+            out.push((next as u8, lo - 1));
+        }
+        next = next.max(hi as u16 + 1);
+        if next > 255 {
+            break;
+        }
+    }
+    if next <= 255 {
+        out.push((next as u8, 255));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Per-generation matcher
 // ---------------------------------------------------------------------------
 
-/// One generation's progress through a [`JsonSchema`]: masks logits, then follows
-/// each chosen token. The text so far is kept for the `grammar_dead_end` error.
+/// One generation's progress through a [`JsonSchema`] or [`RegexSchema`]: masks
+/// logits, then follows each chosen token. The text so far is kept for the
+/// `grammar_dead_end` error.
 pub struct Constrained<'a> {
-    schema: &'a JsonSchema,
+    source: ConstraintSource<'a>,
     index: &'a TokenIndex,
     dfa: Dfa,
     state: u32,
@@ -1656,16 +2254,52 @@ pub struct Constrained<'a> {
     text: Vec<u8>,
 }
 
+enum ConstraintSource<'a> {
+    Json(&'a JsonSchema),
+    Regex(&'a RegexSchema),
+}
+
+impl ConstraintSource<'_> {
+    fn grammar(&self, space_marker: bool) -> Result<Grammar, ReflexError> {
+        match self {
+            ConstraintSource::Json(s) => s.grammar(space_marker),
+            ConstraintSource::Regex(r) => Ok(r.grammar.clone()),
+        }
+    }
+
+    fn mask_ns(&self) -> &std::sync::atomic::AtomicU64 {
+        match self {
+            ConstraintSource::Json(s) => &s.mask_ns,
+            ConstraintSource::Regex(r) => &r.mask_ns,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            ConstraintSource::Json(_) => "json_schema",
+            ConstraintSource::Regex(_) => "regex",
+        }
+    }
+}
+
 impl<'a> Constrained<'a> {
     pub fn new(schema: &'a JsonSchema, index: &'a TokenIndex) -> Result<Self, ReflexError> {
+        Self::with(ConstraintSource::Json(schema), index)
+    }
+
+    pub fn new_regex(regex: &'a RegexSchema, index: &'a TokenIndex) -> Result<Self, ReflexError> {
+        Self::with(ConstraintSource::Regex(regex), index)
+    }
+
+    fn with(source: ConstraintSource<'a>, index: &'a TokenIndex) -> Result<Self, ReflexError> {
         if index.eos.is_none() {
             return Err(schema_err(
                 "this model's tokenizer has no EOS token, so a constrained value can't end",
             ));
         }
-        let (dfa, state) = Dfa::new(schema.grammar(index.space_marker)?);
+        let (dfa, state) = Dfa::new(source.grammar(index.space_marker)?);
         Ok(Constrained {
-            schema,
+            source,
             index,
             dfa,
             state,
@@ -1703,8 +2337,8 @@ impl<'a> Constrained<'a> {
                 }
             }
         }
-        self.schema
-            .mask_ns
+        self.source
+            .mask_ns()
             .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if !any {
             return Err(self.dead_end(
@@ -1744,8 +2378,8 @@ impl<'a> Constrained<'a> {
         }
         self.state = s;
         self.text.extend_from_slice(index.bytes_of(id));
-        self.schema
-            .mask_ns
+        self.source
+            .mask_ns()
             .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         Ok(())
     }
@@ -1753,10 +2387,91 @@ impl<'a> Constrained<'a> {
     /// The `grammar_dead_end` error, carrying the text and ids generated so far.
     pub fn dead_end(&self, why: String, generated: &[u32]) -> ReflexError {
         ReflexError::GrammarDeadEnd {
-            message: format!("json_schema: {why}"),
+            message: format!("{}: {why}", self.source.label()),
             text: self.text(),
             token_ids: generated.to_vec(),
         }
+    }
+}
+
+#[cfg(test)]
+mod regex_tests {
+    use super::RegexSchema;
+
+    fn r(pattern: &str) -> RegexSchema {
+        RegexSchema::compile(pattern).unwrap_or_else(|e| panic!("{pattern}: {e}"))
+    }
+
+    #[test]
+    fn literals_are_full_matches() {
+        let re = r("hello world");
+        assert!(re.accepts("hello world"));
+        assert!(!re.accepts("hello world!"));
+        assert!(!re.accepts("hello worl"));
+    }
+
+    #[test]
+    fn classes_and_quantifiers() {
+        let re = r("^[A-Z][a-z]{2,4}[0-9]+$");
+        assert!(re.accepts("Abc1"));
+        assert!(re.accepts("Zzzz123"));
+        assert!(!re.accepts("abc1"));
+        assert!(!re.accepts("Ab1"));
+        assert!(!re.accepts("Abcdef1"));
+    }
+
+    #[test]
+    fn alternation_and_optional() {
+        let re = r("(?:cat|dog)s?");
+        for s in ["cat", "cats", "dog", "dogs"] {
+            assert!(re.accepts(s), "{s}");
+        }
+        assert!(!re.accepts("catss"));
+        assert!(!re.accepts("cow"));
+    }
+
+    #[test]
+    fn escapes_and_unicode() {
+        assert!(r(r"\d+\.\d+").accepts("3.14"));
+        assert!(!r(r"\d+\.\d+").accepts("3,14"));
+        assert!(r(r"\w+").accepts("a_Z09"));
+        assert!(r(r"\s").accepts("\n"));
+        assert!(r(r"\x41\u0042\u{43}").accepts("ABC"));
+        assert!(r("café").accepts("café"));
+    }
+
+    #[test]
+    fn negation_and_ranges() {
+        let re = r("[^0-9]{3}");
+        assert!(re.accepts("abc"));
+        assert!(!re.accepts("ab1"));
+        assert!(r("[a-cx-z]").accepts("z"));
+        assert!(!r("[a-cx-z]").accepts("d"));
+    }
+
+    #[test]
+    fn dot_matches_any_byte() {
+        assert!(r("a.c").accepts("abc"));
+        assert!(r("a.c").accepts("a c"));
+        assert!(!r("a.c").accepts("ac"));
+    }
+
+    #[test]
+    fn rejects_unsupported_syntax() {
+        assert!(RegexSchema::compile(r"\bword").is_err());
+        assert!(RegexSchema::compile("(?=x)").is_err());
+        assert!(RegexSchema::compile("(a?)*").is_err());
+        assert!(RegexSchema::compile("[z-a]").is_err());
+        assert!(RegexSchema::compile("(abc").is_err());
+    }
+
+    #[test]
+    fn unbounded_and_bounded_repeats() {
+        assert!(r("a{2,}").accepts("aa"));
+        assert!(r("a{2,}").accepts("aaaa"));
+        assert!(!r("a{2,}").accepts("a"));
+        assert!(r("a{2,3}").accepts("aaa"));
+        assert!(!r("a{2,3}").accepts("aaaa"));
     }
 }
 

@@ -108,13 +108,13 @@ fn run(opts: Opts) -> Result<(ExternalEnergy, i32), String> {
         })
     };
 
-    let (idle_start, idle_start_mj) = next_update(&counter, UPDATE_TIMEOUT)?;
+    let (idle_start, idle_start_mj) = next_update(counter, UPDATE_TIMEOUT)?;
     sleep(Duration::from_millis(opts.idle_ms));
-    let (idle_end, idle_end_mj) = next_update(&counter, UPDATE_TIMEOUT)?;
+    let (idle_end, idle_end_mj) = next_update(counter, UPDATE_TIMEOUT)?;
     let idle_mj = idle_end_mj.saturating_sub(idle_start_mj);
     let idle_power_mw = idle_mj as f64 / (idle_end - idle_start).as_secs_f64();
 
-    let (window_start, start_mj) = next_update(&counter, UPDATE_TIMEOUT)?;
+    let (window_start, start_mj) = next_update(counter, UPDATE_TIMEOUT)?;
     let start = Instant::now();
     let status = Command::new(&opts.command[0])
         .args(&opts.command[1..])
@@ -122,7 +122,7 @@ fn run(opts: Opts) -> Result<(ExternalEnergy, i32), String> {
         .map_err(|e| format!("running {:?}: {e}", opts.command[0]))?;
     let wall = start.elapsed();
     sleep(Duration::from_millis(opts.settle_ms));
-    let (window_end, end_mj) = next_update(&counter, UPDATE_TIMEOUT)?;
+    let (window_end, end_mj) = next_update(counter, UPDATE_TIMEOUT)?;
     let window = window_end - window_start;
     let gross_mj = end_mj.saturating_sub(start_mj);
 

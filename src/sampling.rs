@@ -44,6 +44,9 @@ pub struct SamplingParams {
     pub top_p: Option<f32>,
     pub seed: Option<u64>,
     pub json_schema: Option<std::sync::Arc<crate::grammar::JsonSchema>>,
+    /// A regular expression the generated text must fully match
+    /// (`crate::grammar::RegexSchema`). Mutually exclusive with `json_schema`.
+    pub regex: Option<std::sync::Arc<crate::grammar::RegexSchema>>,
     pub stop_token_ids: Vec<u32>,
 }
 
@@ -55,6 +58,7 @@ impl Default for SamplingParams {
             top_p: None,
             seed: None,
             json_schema: None,
+            regex: None,
             stop_token_ids: Vec::new(),
         }
     }

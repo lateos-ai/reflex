@@ -121,6 +121,42 @@ pub enum GgmlType {
 }
 
 impl GgmlType {
+    /// The canonical GGML type name (`F16`, `Q4_K`, ...), or
+    /// `Unknown(<code>)` for a code this parser doesn't name.
+    pub fn name(&self) -> String {
+        match self {
+            GgmlType::F32 => "F32".into(),
+            GgmlType::F16 => "F16".into(),
+            GgmlType::Q4_0 => "Q4_0".into(),
+            GgmlType::Q4_1 => "Q4_1".into(),
+            GgmlType::Q5_0 => "Q5_0".into(),
+            GgmlType::Q5_1 => "Q5_1".into(),
+            GgmlType::Q8_0 => "Q8_0".into(),
+            GgmlType::Q8_1 => "Q8_1".into(),
+            GgmlType::Q2K => "Q2_K".into(),
+            GgmlType::Q3K => "Q3_K".into(),
+            GgmlType::Q4K => "Q4_K".into(),
+            GgmlType::Q5K => "Q5_K".into(),
+            GgmlType::Q6K => "Q6_K".into(),
+            GgmlType::Q8K => "Q8_K".into(),
+            GgmlType::IQ2XXS => "IQ2_XXS".into(),
+            GgmlType::IQ2XS => "IQ2_XS".into(),
+            GgmlType::IQ3XXS => "IQ3_XXS".into(),
+            GgmlType::IQ1S => "IQ1_S".into(),
+            GgmlType::IQ3S => "IQ3_S".into(),
+            GgmlType::IQ2S => "IQ2_S".into(),
+            GgmlType::IQ4XS => "IQ4_XS".into(),
+            GgmlType::IQ1M => "IQ1_M".into(),
+            GgmlType::I8 => "I8".into(),
+            GgmlType::I16 => "I16".into(),
+            GgmlType::I32 => "I32".into(),
+            GgmlType::I64 => "I64".into(),
+            GgmlType::F64 => "F64".into(),
+            GgmlType::Bf16 => "BF16".into(),
+            GgmlType::Unknown(code) => format!("Unknown({code})"),
+        }
+    }
+
     fn from_u32(v: u32) -> Self {
         match v {
             0 => GgmlType::F32,

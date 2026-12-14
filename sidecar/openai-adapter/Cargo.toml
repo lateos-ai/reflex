@@ -33,3 +33,13 @@ minijinja = { version = "2", features = ["loop_controls"] }
 # (`.startswith()`, `.get()`, `.split()`, ...), which plain Jinja lacks (Qwen3.5 and
 # Gemma 4 templates fail to render without them).
 minijinja-contrib = { version = "2", features = ["pycompat"] }
+
+# Optional Ed25519 audit attestations (`src/attestation.rs`): enabled with
+# `--features attestation` and `REFLEX_ATTESTATION_KEY`; ring/sha2 stay out of the
+# default sidecar build, which is still pure-safe-Rust host code.
+ring = { version = "0.17", optional = true }
+sha2 = { version = "0.10", optional = true }
+
+[features]
+default = []
+attestation = ["dep:ring", "dep:sha2"]

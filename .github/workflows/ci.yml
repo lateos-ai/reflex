@@ -44,12 +44,12 @@ jobs:
         # `shell: bash`: the loop is bash syntax, and windows-latest defaults to pwsh.
         shell: bash
         run: |
-          for feature in ipc json-output download nvml; do
+          for feature in ipc json-output download nvml attestation; do
             cargo check --locked --features "$feature"
           done
 
       - name: Clippy
-        run: cargo clippy --locked --all-targets --features ipc -- -D warnings
+        run: cargo clippy --locked --all-targets --features ipc,attestation -- -D warnings
 
       # Lints the `download` feature (not just type-checks it, as the feature
       # matrix above does). Ubuntu-only because it needs libssl-dev/pkg-config.
@@ -61,7 +61,7 @@ jobs:
           cargo clippy --locked --all-targets --features ipc,download -- -D warnings
 
       - name: Test (GPU-hardware tests are #[ignore]d and skipped here)
-        run: cargo test --locked --features ipc,nvml
+        run: cargo test --locked --features ipc,nvml,attestation
 
   # sidecar/openai-adapter is a deliberately separate Cargo project (own
   # Cargo.toml/Cargo.lock, not a workspace member, no dependency on reflex-engine --
@@ -93,11 +93,20 @@ jobs:
       - name: Build
         run: cargo build --locked --all-targets
 
+      - name: Build (optional attestation feature)
+        run: cargo check --locked --all-targets --features attestation
+
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Clippy (optional attestation feature)
+        run: cargo clippy --locked --all-targets --features attestation -- -D warnings
+
       - name: Test
         run: cargo test --locked
+
+      - name: Test (optional attestation feature)
+        run: cargo test --locked --features attestation
 
   # License, ban and source policy for both Cargo projects (deny.toml). Advisories
   # are deliberately not checked here: see deny.toml's header.
@@ -137,6 +146,9 @@ jobs:
 
       - name: Compile-check the worker's Python (syntax only)
         run: python -m py_compile .runpod/handler.py .runpod/rag.py .runpod/compliance.py
+
+      - name: Compile-check the Python ctypes bindings
+        run: python -m py_compile bindings/python/reflex_engine/__init__.py
 
       - name: Unit-test rag.py and compliance.py
         run: |

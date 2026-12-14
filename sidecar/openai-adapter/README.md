@@ -156,6 +156,17 @@ for chunk in resp:
 `api_key` is required by the SDK's client constructor but never checked or used —
 this sidecar has no auth (see Known limitations).
 
+## Optional signed audit records
+
+Build with `--features attestation` and set `REFLEX_ATTESTATION_KEY` to a PKCS#8 v2 DER
+Ed25519 key (`openssl genpkey -algorithm ed25519 | openssl pkcs8 -topk8 -nocrypt
+-outform DER`). Each completed chat (streaming and non-streaming), classify, embeddings
+and `/v1/systemone` request appends one signed JSON line to `REFLEX_AUDIT_LOG`; with no
+log path set it goes to stderr. The record carries the request id, model label, prompt
+SHA-256, generated token ids, output SHA-256, timestamp and key id, with the signature
+covering a fixed canonical byte string. Off by default: neither `ring` nor any crypto
+code is in the default sidecar build, and an unset key means no hashing/logging.
+
 ## Scope
 
 Implements `POST /v1/chat/completions`, both non-streaming (JSON) and streaming

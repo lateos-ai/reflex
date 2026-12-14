@@ -56,6 +56,15 @@
 //!
 //! Usage: `reflex generate <path-to-gguf> [prompt] [--max-tokens N] [--export-kv <file> [--export-kv-dtype f32|f16]] [--json]`
 //!        `reflex generate <path-to-gguf> [continuation-prompt] [--max-tokens N] --import-kv <file>`
+//!        `reflex generate <path-to-gguf> <prompt> --save-state <file> [--state-dtype f32|f16]`
+//!        `reflex generate <path-to-gguf> <continuation> --load-state <file>`
+//!        `reflex generate <path-to-gguf> <prompt> (--json-schema <file> | --regex <pattern>)`
+//!        `reflex generate <path-to-gguf> <prompt> --signing-key <der> [--attestation-out <file>] [--audit-log <file>]`
+//!
+//! `--save-state`/`--load-state` are caller-managed KV prefix snapshots: a single
+//! file with the model digest, token ids and the exported cache. The engine never
+//! stores them itself. `--signing-key` (needs `--features attestation`) writes an
+//! Ed25519-signed one-line portable attestation of the prompt/model/output.
 //!
 //! `--json` (needs `cargo build --features json-output`) prints each result
 //! as one line of JSON instead of the plain `REFLEX_*_OK key=value` text --
@@ -182,6 +191,13 @@ pub fn run(args: Vec<String>) {
     let mut seed: Option<u64> = None;
     let mut json = false;
     let mut json_schema_path: Option<String> = None;
+    let mut regex_pattern: Option<String> = None;
+    let mut save_state: Option<String> = None;
+    let mut load_state: Option<String> = None;
+    let mut state_dtype: Option<String> = None;
+    let mut signing_key: Option<String> = None;
+    let mut attestation_out: Option<String> = None;
+    let mut audit_log: Option<String> = None;
 
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -202,6 +218,25 @@ pub fn run(args: Vec<String>) {
             "--lora" => lora_path = Some(args.next().expect("--lora requires a file path")),
             "--json-schema" => {
                 json_schema_path = Some(args.next().expect("--json-schema requires a file path"))
+            }
+            "--regex" => regex_pattern = Some(args.next().expect("--regex requires a pattern")),
+            "--save-state" => {
+                save_state = Some(args.next().expect("--save-state requires a file path"))
+            }
+            "--load-state" => {
+                load_state = Some(args.next().expect("--load-state requires a file path"))
+            }
+            "--state-dtype" => {
+                state_dtype = Some(args.next().expect("--state-dtype requires `f32` or `f16`"))
+            }
+            "--signing-key" => {
+                signing_key = Some(args.next().expect("--signing-key requires a key path"))
+            }
+            "--attestation-out" => {
+                attestation_out = Some(args.next().expect("--attestation-out requires a file path"))
+            }
+            "--audit-log" => {
+                audit_log = Some(args.next().expect("--audit-log requires a file path"))
             }
             "--weights" => {
                 weights_flag = Some(args.next().expect("--weights requires `f16` or `f32`"))
@@ -254,6 +289,7 @@ pub fn run(args: Vec<String>) {
         top_p,
         seed,
         json_schema: None,
+        regex: None,
         stop_token_ids: Vec::new(),
     };
     if quickstart && model_spec.is_some() {
@@ -265,7 +301,7 @@ pub fn run(args: Vec<String>) {
         None => {
             let gguf_path = positional.next().unwrap_or_else(|| {
                 panic!(
-                    "usage: reflex generate <path-to-gguf> [prompt] [--max-tokens N] [--export-kv <file>] [--json-schema <file>] [--lora <adapter.gguf>] [--weights f16|f32] | \
+                    "usage: reflex generate <path-to-gguf> [prompt] [--max-tokens N] [--export-kv <file>] [--json-schema <file> | --regex <pattern>] [--lora <adapter.gguf>] [--weights f16|f32] [--save-state <file> [--state-dtype f32|f16]] [--load-state <file>] [--signing-key <der> [--attestation-out <file>] [--audit-log <file>]] | \
                      reflex generate --model <org/repo:file.gguf> [prompt] | reflex generate --quickstart [prompt]"
                 )
             });
@@ -285,9 +321,46 @@ pub fn run(args: Vec<String>) {
     if export_kv.is_some() && max_tokens != 1 {
         panic!("--export-kv only captures the cache after the initial prompt pass -- omit --max-tokens (defaults to 1) when exporting");
     }
+    if regex_pattern.is_some() && json_schema_path.is_some() {
+        panic!("--regex and --json-schema are mutually exclusive constraints");
+    }
+    if save_state.is_some() && load_state.is_some() {
+        panic!("--save-state and --load-state cannot be combined in the same run");
+    }
+    if save_state.is_some() && export_kv.is_some() {
+        panic!("--save-state and --export-kv both capture the post-prompt state; pass only one");
+    }
+    if load_state.is_some() && import_kv.is_some() {
+        panic!("--load-state and --import-kv both resume from a saved state; pass only one");
+    }
+    if save_state.is_some() && json_schema_path.is_some() {
+        panic!("--save-state can't be combined with --json-schema: the state is captured after the prompt, before any value is generated");
+    }
+    if save_state.is_some() && max_tokens != 1 {
+        panic!("--save-state captures the state after the initial prompt pass -- omit --max-tokens (defaults to 1) when saving");
+    }
+    if state_dtype.is_some() && save_state.is_none() {
+        panic!("--state-dtype applies only with --save-state");
+    }
+    if (attestation_out.is_some() || audit_log.is_some()) && signing_key.is_none() {
+        panic!("--attestation-out/--audit-log require --signing-key");
+    }
+    if signing_key.is_some() {
+        #[cfg(not(feature = "attestation"))]
+        panic!(
+            "--signing-key/--attestation-out/--audit-log require a binary built with \
+             `cargo build --features attestation`"
+        );
+        #[cfg(feature = "attestation")]
+        if save_state.is_some() {
+            panic!("--signing-key attests a generation; it cannot be combined with --save-state");
+        }
+    }
 
     let file =
         GgufFile::open(&gguf_path).unwrap_or_else(|e| panic!("failed to open {gguf_path}: {e}"));
+    reflex_engine::preflight::inspect(&file)
+        .unwrap_or_else(|e| panic!("cannot run {gguf_path}: {e}"));
     let gguf_open_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let e_gguf_open = sampler.measure();
     let device = diagnostics::init_device_with_diagnostics(0).unwrap_or_else(|e| panic!("{e}"));
@@ -426,14 +499,144 @@ pub fn run(args: Vec<String>) {
         reflex_engine::fast_exit(0);
     }
 
+    if let Some(save_path) = &save_state {
+        let dtype = match &state_dtype {
+            None => model.kv_cache_dtype(),
+            Some(d) => kv_io::KvDtype::parse(d).unwrap_or_else(|e| crate::fail("--state-dtype", e)),
+        };
+        let start = Instant::now();
+        let model_sha = reflex_engine::snapshot::file_sha256(&gguf_path)
+            .unwrap_or_else(|e| crate::fail("failed to hash the model file", e));
+        let model_sha_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let (token_ids, text, state, _) = model
+            .generate_pin_prefix(
+                &prompt,
+                reflex_engine::model::Resume::Fresh,
+                &reflex_engine::sampling::SamplingParams::default(),
+                |_logits| {},
+                |_id, _text| {},
+            )
+            .unwrap_or_else(|e| crate::fail("--save-state failed", e));
+        let prompt_ids = model
+            .encode_prompt_ids(&prompt)
+            .unwrap_or_else(|e| crate::fail("--save-state failed", e));
+        let cache = model
+            .download_prefix_as(&state, dtype)
+            .unwrap_or_else(|e| crate::fail("--save-state failed", e));
+        let (seq_len, num_layers) = cache.shape();
+        drop(state);
+        let header = reflex_engine::snapshot::SnapshotHeader {
+            arch: model.architecture_kind().as_str().to_string(),
+            quant: model.weights_dtype().as_str().to_string(),
+            model_sha256: model_sha,
+            prefix_text: prompt.clone(),
+            token_ids: prompt_ids.clone(),
+        };
+        let start = Instant::now();
+        reflex_engine::snapshot::save(save_path, &header, &cache)
+            .unwrap_or_else(|e| crate::fail("failed to save state", e));
+        let write_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "REFLEX_GENERATE_STATE_SAVE_OK path={save_path:?} seq_len={seq_len} num_layers={num_layers} tokens={} model_sha256={} state_write_ms={write_ms:.3} model_sha_ms={model_sha_ms:.3}",
+            prompt_ids.len(),
+            reflex_engine::sha256::to_hex(&model_sha),
+        );
+        let (token_id, text) = (token_ids[0], text);
+        let elapsed = t0.elapsed();
+        let energy_measurement = sampler.measure();
+        let prompt_eval_ms = elapsed.as_secs_f64() * 1000.0 - model_ready_ms;
+        let process_start_to_first_token_ms = elapsed.as_secs_f64() * 1000.0;
+        print_phase_report(
+            json,
+            gguf_open_ms,
+            cuda_init_ms,
+            model_load_ms,
+            prompt_eval_ms,
+            &e_gguf_open,
+            &e_cuda_init,
+            &e_model_load,
+            &energy_measurement,
+        );
+        if json {
+            #[cfg(feature = "json-output")]
+            reflex_engine::cli_output::print_json_line(
+                &reflex_engine::cli_output::GenerateResultJson {
+                    schema_version: reflex_engine::cli_output::SCHEMA_VERSION,
+                    process_start_to_first_token_ms,
+                    process_start_to_last_token_ms: None,
+                    gguf_open_ms,
+                    cuda_init_ms,
+                    model_load_ms,
+                    prompt_eval_ms,
+                    num_generated: None,
+                    token_id,
+                    token_ids: None,
+                    token_text: text,
+                    joules: energy_measurement.as_ref().map(|m| m.joules),
+                    energy_method: energy_measurement.as_ref().map(|m| m.method.as_str()),
+                    weights_dtype,
+                    kv_io_ms: Some(write_ms),
+                },
+            );
+            #[cfg(not(feature = "json-output"))]
+            json_output_unavailable();
+        } else {
+            println!(
+                "REFLEX_GENERATE_OK process_start_to_first_token_ms={process_start_to_first_token_ms:.3} gguf_open_ms={gguf_open_ms:.3} cuda_init_ms={cuda_init_ms:.3} model_load_ms={model_load_ms:.3} prompt_eval_ms={prompt_eval_ms:.3} token_id={token_id} token_text={text:?}{} weights_dtype={weights_dtype} kv_io_ms={write_ms:.3}",
+                energy_suffix(energy_measurement.as_ref()),
+            );
+        }
+        let report = RunReport::collect(
+            "generate",
+            process_start_to_first_token_ms,
+            None,
+            Phases {
+                gguf_open_ms,
+                cuda_init_ms,
+                model_load_ms,
+                prompt_eval_ms,
+            },
+            gpu.as_ref(),
+            &sampler,
+            &model,
+            &file,
+            &gguf_path,
+            energy_measurement.as_ref(),
+        );
+        print_run_report(json, &report);
+        crate::report_f16_activation_stats(&model);
+        crate::report_lazy_experts(&model);
+        reflex_engine::fast_exit(0);
+    }
+
     let mut read_ms: Option<f64> = None;
-    let imported = import_kv.as_ref().map(|path| {
+    let imported = if let Some(path) = &load_state {
+        let start = Instant::now();
+        let model_sha = reflex_engine::snapshot::file_sha256(&gguf_path)
+            .unwrap_or_else(|e| crate::fail("failed to hash the model file", e));
+        let snapshot = reflex_engine::snapshot::load(path)
+            .unwrap_or_else(|e| crate::fail("failed to load state", e));
+        snapshot
+            .validate_for(&model, &model_sha)
+            .unwrap_or_else(|e| crate::fail("state file rejected", e));
+        eprintln!(
+            "loaded state: {} prompt tokens, arch={}, quant={}",
+            snapshot.header.token_ids.len(),
+            snapshot.header.arch,
+            snapshot.header.quant,
+        );
+        let kv = snapshot.kv;
+        read_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+        Some(kv)
+    } else if let Some(path) = &import_kv {
         let start = Instant::now();
         let kv =
             kv_io::import_kv(path).unwrap_or_else(|e| crate::fail("failed to import KV cache", e));
         read_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
-        kv
-    });
+        Some(kv)
+    } else {
+        None
+    };
     if let Some(path) = &json_schema_path {
         let text = std::fs::read_to_string(path)
             .unwrap_or_else(|e| crate::fail(&format!("failed to read --json-schema {path}"), e));
@@ -441,6 +644,13 @@ pub fn run(args: Vec<String>) {
             model
                 .compile_json_schema(&text)
                 .unwrap_or_else(|e| crate::fail("invalid --json-schema", e)),
+        );
+    }
+    if let Some(pattern) = &regex_pattern {
+        sampling.regex = Some(
+            model
+                .compile_regex(pattern)
+                .unwrap_or_else(|e| crate::fail("invalid --regex", e)),
         );
     }
 
@@ -474,11 +684,17 @@ pub fn run(args: Vec<String>) {
     let energy_measurement = sampler.measure();
     let prompt_eval_ms = first_token_ms.unwrap_or(total_ms) - model_ready_ms;
     let read_ms = read_ms.map(|ms| ms + upload_ms.unwrap_or(0.0));
-    if let Some(schema) = &sampling.json_schema {
-        if std::env::var("REFLEX_GRAMMAR_PROFILE").is_ok_and(|v| v == "1") {
+    if std::env::var("REFLEX_GRAMMAR_PROFILE").is_ok_and(|v| v == "1") {
+        if let Some(schema) = &sampling.json_schema {
             eprintln!(
                 "REFLEX_GRAMMAR_PROFILE mask_ms_total={:.3}",
                 schema.mask_ms_total()
+            );
+        }
+        if let Some(regex) = &sampling.regex {
+            eprintln!(
+                "REFLEX_GRAMMAR_PROFILE mask_ms_total={:.3}",
+                regex.mask_ms_total()
             );
         }
     }
@@ -494,6 +710,41 @@ pub fn run(args: Vec<String>) {
         &e_model_load,
         &first_token_energy,
     );
+
+    #[cfg(feature = "attestation")]
+    if let Some(key_path) = &signing_key {
+        let key = reflex_engine::attestation::SigningKey::from_file(key_path)
+            .unwrap_or_else(|e| crate::fail("failed to load signing key", e));
+        let model_sha = reflex_engine::snapshot::file_sha256(&gguf_path)
+            .unwrap_or_else(|e| crate::fail("failed to hash the model file", e));
+        let record = reflex_engine::attestation::sign(
+            &reflex_engine::attestation::AttestationInput {
+                kind: reflex_engine::attestation::AttestationKind::Generate,
+                model_sha256: model_sha,
+                prompt: &prompt,
+                token_ids: &tokens,
+                text: &text,
+                request_id: None,
+            },
+            &key,
+        );
+        reflex_engine::attestation::write_outputs(
+            &record,
+            attestation_out.as_deref(),
+            audit_log.as_deref(),
+        )
+        .unwrap_or_else(|e| crate::fail("failed to write attestation", e));
+        if attestation_out.is_none() && audit_log.is_none() {
+            println!("REFLEX_ATTESTATION {record}");
+        } else {
+            println!(
+                "REFLEX_ATTESTATION_OK key_id={} attestation_out={:?} audit_log={:?}",
+                key.key_id(),
+                attestation_out,
+                audit_log
+            );
+        }
+    }
 
     if json {
         #[cfg(feature = "json-output")]
