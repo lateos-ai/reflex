@@ -3,7 +3,7 @@
 //! and `gemma-4-31B-it-GGUF` files (docs/design/gemma4.md's "Confirmed
 //! conventions").
 
-use super::config::{parse_gemma4_config, Gemma4LayerShape};
+use super::config::{parse_gemma4_config, parse_model_config, Gemma4LayerShape};
 use crate::gguf::GgufFile;
 use std::io::Write;
 
@@ -284,4 +284,22 @@ fn global_layers_need_matching_rope_freqs() {
         Val::Bools(vec![true; 48]),
     );
     assert!(parse_gemma4_config(&h.open()).is_ok());
+}
+
+#[test]
+fn pre_gemma4_architectures_are_rejected_by_name() {
+    for arch in ["gemma", "gemma2", "gemma3"] {
+        let h = Header {
+            kv: vec![("general.architecture".to_string(), Val::Str(arch))],
+            tensors: Vec::new(),
+        };
+        let err = match parse_model_config(&h.open()) {
+            Ok(_) => panic!("pre-Gemma-4 architectures must not reach the generic dense path"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains(arch),
+            "error should name the rejected architecture: {err}"
+        );
+    }
 }
