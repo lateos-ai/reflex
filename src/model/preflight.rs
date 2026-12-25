@@ -16,7 +16,7 @@
 use super::config::{
     is_encoder, parse_encoder_config, parse_gemma4_config, parse_granite_hybrid_config,
     parse_hybrid_layer_kinds, parse_hybrid_moe_config, parse_kolibri_config, parse_mla_config,
-    parse_model_config,
+    parse_model_config, Pooling,
 };
 use crate::error::ReflexError;
 use crate::gguf::{GgufFile, GgufValue};
@@ -160,11 +160,17 @@ pub fn inspect(file: &GgufFile) -> Result<Report, ReflexError> {
             let (cfg, _, moe) = parse_model_config(file)?;
             head_dim = cfg.head_dim;
             if is_encoder(file, &architecture) {
-                parse_encoder_config(file, &architecture, &cfg)?;
+                let enc = parse_encoder_config(file, &architecture, &cfg)?;
                 notes.push(
-                    "Embedding model (attention.causal=false): generation/System1 are \
-                     rejected; only `reflex embed`/IPC embed/FFI reflex_embed work"
-                        .to_string(),
+                    if enc.is_some_and(|e| e.pooling == Pooling::DecisionReadout) {
+                        "Decision model (attention.causal=false, decision.type set): only IPC \
+                         label_prompts / the sidecar's /v1/systemone work, one full \
+                         bidirectional read per question"
+                    } else {
+                        "Embedding model (attention.causal=false): generation/System1 are \
+                         rejected; only `reflex embed`/IPC embed/FFI reflex_embed work"
+                    }
+                    .to_string(),
                 );
             } else if moe.is_some() {
                 notes.push("Generic MoE: routed experts via top-k, no shared experts".to_string());

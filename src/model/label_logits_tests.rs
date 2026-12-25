@@ -60,6 +60,7 @@ fn label_logits_single_prompt_matches_system1_scores() {
         .label_logits(&[LabelPrompt {
             prompt: p.clone(),
             labels: labels(3),
+            ..Default::default()
         }])
         .expect("label_logits");
     assert_eq!(out.shared_tokens, 0);
@@ -94,6 +95,7 @@ fn label_logits_shared_prefix_matches_separate_prompts() {
                 &["billing", "shipping", "technical"],
             ),
             labels: labels(3),
+            ..Default::default()
         },
         LabelPrompt {
             prompt: prompt(
@@ -101,10 +103,12 @@ fn label_logits_shared_prefix_matches_separate_prompts() {
                 &["can wait", "this week", "today", "right now"],
             ),
             labels: labels(4),
+            ..Default::default()
         },
         LabelPrompt {
             prompt: prompt("Is the customer angry?", &["yes", "no"]),
             labels: labels(2),
+            ..Default::default()
         },
     ];
     let shared = model.label_logits(&prompts).expect("shared");
@@ -130,6 +134,7 @@ fn label_logits_identical_prompts() {
     let p = LabelPrompt {
         prompt: prompt("Which team?", &["billing", "shipping"]),
         labels: labels(2),
+        ..Default::default()
     };
     let out = model.label_logits(&[p.clone(), p]).expect("label_logits");
     assert_eq!(out.shared_tokens, out.results[0].tokens - 1);
@@ -153,6 +158,7 @@ fn label_logits_rejects_bad_labels() {
             .label_logits(&[LabelPrompt {
                 prompt: p.clone(),
                 labels,
+                ..Default::default()
             }])
             .unwrap_err();
         assert_eq!(err.kind(), "invalid_input");
@@ -196,6 +202,7 @@ fn label_logits_tiny_lev_reads_all_255_labels() {
         .label_logits(&[LabelPrompt {
             prompt: p.clone(),
             labels: labels.clone(),
+            ..Default::default()
         }])
         .expect("label_logits");
     let r = &out.results[0];
@@ -206,6 +213,7 @@ fn label_logits_tiny_lev_reads_all_255_labels() {
         .label_logits(&[LabelPrompt {
             prompt: p,
             labels: vec![labels[254].clone(), labels[0].clone()],
+            ..Default::default()
         }])
         .expect("subset");
     assert_eq!(some.results[0].logits, [r.logits[254], r.logits[0]]);

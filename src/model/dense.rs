@@ -1945,6 +1945,18 @@ impl Model {
                 }
             }
         }
+        self.prefill_dense_batched_ids(ids, imported, extra_headroom)
+    }
+
+    /// [`Self::prefill_dense_batched`] on already-encoded `ids` (BOS, if any,
+    /// already in place).
+    pub(super) fn prefill_dense_batched_ids(
+        &self,
+        ids: Vec<u32>,
+        imported: Option<DensePrefix<'_>>,
+        extra_headroom: usize,
+    ) -> Result<DensePrefillResult, ReflexError> {
+        let start_pos = start_pos_of(imported);
         if ids.is_empty() {
             return Err(ReflexError::InvalidInput(
                 "encode produced no tokens".to_string(),

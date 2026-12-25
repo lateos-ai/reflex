@@ -103,7 +103,7 @@ use self::granite_hybrid::*;
 use self::hybrid::*;
 use self::kernels::*;
 use self::kv_cache::*;
-pub use self::label_logits::{LabelLogits, LabelPrompt, LabelPromptResult};
+pub use self::label_logits::{LabelLogits, LabelPrompt, LabelPromptResult, PromptPart};
 use self::loading::*;
 pub use self::loading::{F16ActivationStats, LoadOptions, WeightsDtype};
 use self::mla::*;
@@ -120,6 +120,10 @@ mod attention_online_tests;
 mod attention_tiled_dense_tests;
 #[cfg(test)]
 mod attention_tiled_tests;
+#[cfg(test)]
+mod decision_encoder_config_tests;
+#[cfg(test)]
+mod decision_encoder_tests;
 #[cfg(test)]
 mod decode_step_tests;
 #[cfg(test)]

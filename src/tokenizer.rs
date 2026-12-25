@@ -713,6 +713,37 @@ impl Tokenizer {
         self.encode_plain(text, true)
     }
 
+    /// Encodes untrusted input text that sits inside a rendered prompt: special
+    /// tokens are matched as in [`Self::encode`], then each `CONTROL` match is
+    /// replaced by its spelling encoded on its own as plain text, so input can't
+    /// produce a control token, and the text around it keeps its BPE boundaries.
+    /// `USER_DEFINED` matches stay tokens. This is llama.cpp's Nemotron decision
+    /// prompt rule (`fill_task_nemotron`, `441c2309`).
+    pub fn encode_input(&self, text: &str) -> Result<Vec<u32>, ReflexError> {
+        const TOKEN_TYPE_CONTROL: i32 = 3;
+        let mut ids = Vec::new();
+        let mut prev_special = true;
+        for fragment in self.fragments(text) {
+            match fragment {
+                Fragment::Special(id)
+                    if self.token_type.get(id as usize) == Some(&TOKEN_TYPE_CONTROL) =>
+                {
+                    ids.extend(self.encode_no_special(&self.tokens[id as usize])?);
+                    prev_special = true;
+                }
+                Fragment::Special(id) => {
+                    ids.push(id);
+                    prev_special = true;
+                }
+                Fragment::Raw(span) => {
+                    ids.extend(self.encode_plain(span, prev_special)?);
+                    prev_special = false;
+                }
+            }
+        }
+        Ok(ids)
+    }
+
     /// Whether `text`, encoded with [`Self::encode_continuation`] after a state
     /// of `after_special`, ends on a special token: the `after_special` to encode
     /// whatever comes next with. Empty text leaves the state unchanged.

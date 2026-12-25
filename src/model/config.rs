@@ -412,11 +412,15 @@ pub(super) struct AttnTemperature {
     pub(super) floor_scale: f32,
 }
 
-/// What an encoder reduces its final hidden states to. Only mean pooling
-/// (llama.cpp's `LLAMA_POOLING_TYPE_MEAN`, 1) is implemented.
+/// What an encoder reduces its final hidden states to. Of the pooled outputs,
+/// only mean pooling (llama.cpp's `LLAMA_POOLING_TYPE_MEAN`, 1) is implemented.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Pooling {
     Mean,
+    /// A decision model (`<arch>.decision.type` set, no pooling type), such as
+    /// Nemotron-3.5-Decision: nothing is pooled. The LM head is read at the last
+    /// position of a bidirectional read, through `Model::label_logits`.
+    DecisionReadout,
 }
 
 /// An encoder's settings beyond [`LayerConfig`], from [`parse_encoder_config`].
@@ -451,8 +455,10 @@ pub(super) fn parse_encoder_config(
         return Ok(None);
     }
     let key = |suffix: &str| format!("{architecture}.{suffix}");
+    let is_decision = file.metadata.contains_key(&key("decision.type"));
     let pooling = match u64_meta(file, &key("pooling_type")) {
         Some(1) => Pooling::Mean,
+        None | Some(0) if is_decision => Pooling::DecisionReadout,
         other => {
             return Err(crate::reflex_err!(
                 UnsupportedArchitecture,

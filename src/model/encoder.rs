@@ -107,9 +107,25 @@ impl Model {
         self.encoder.is_some()
     }
 
+    /// Whether this is a bidirectional decision model ([`Pooling::DecisionReadout`]),
+    /// read only through [`Self::label_logits`].
+    pub fn is_decision_encoder(&self) -> bool {
+        self.encoder
+            .as_ref()
+            .is_some_and(|e| e.cfg.pooling == Pooling::DecisionReadout)
+    }
+
     /// Errors on an embedding model: it has no next-token logits, so
     /// generation, System1 scoring and prefix caching don't apply.
     pub(super) fn check_generative(&self) -> Result<(), ReflexError> {
+        if self.is_decision_encoder() {
+            return Err(ReflexError::InvalidInput(
+                "this is a decision model (bidirectional attention): it only answers label \
+                 prompts (IPC `label_prompts`, the sidecar's /v1/systemone), not generation \
+                 or candidate scoring"
+                    .to_string(),
+            ));
+        }
         if self.encoder.is_some() {
             return Err(ReflexError::InvalidInput(
                 "this is an embedding model (bidirectional attention, pooled output): \
@@ -133,6 +149,13 @@ impl Model {
                     .to_string(),
             )
         })?;
+        if enc.cfg.pooling == Pooling::DecisionReadout {
+            return Err(ReflexError::InvalidInput(
+                "this is a decision model: it has no embedding output, read it with label \
+                 prompts (IPC `label_prompts`, the sidecar's /v1/systemone)"
+                    .to_string(),
+            ));
+        }
         let (ids, hidden, _k, _v, _seq_len) = self.prefill_dense_batched(text, None, 0)?;
         let rows = ids.len();
         let hidden_size = self.cfg.hidden_size;
@@ -145,6 +168,7 @@ impl Model {
         )?;
         let pooled = match enc.cfg.pooling {
             Pooling::Mean => self.mean_pool(enc, &normed, rows, hidden_size)?,
+            Pooling::DecisionReadout => unreachable!("checked before the prefill"),
         };
         let mut vector = self
             .device
