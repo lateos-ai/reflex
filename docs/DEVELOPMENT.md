@@ -447,6 +447,13 @@ in `test-data/` locally:
   engine's `test_decision_prompt_tokens_match_llama_cpp_goldens_if_configured` check a
   GGUF against those goldens when `SYSTEMONE_GOLDEN_GGUF`, `SYSTEMONE_GOLDENS` (and,
   for the sidecar, `SYSTEMONE_GOLDEN_REQUESTS`) are set.
+- Nemotron-3.5-Decision ([design/nemotron-decision.md](design/nemotron-decision.md)):
+  `test-data/nemotron-3.5-decision-8b-header.gguf` is the real header of
+  `netprojects/NVIDIA-Nemotron-3.5-Decision-8B-GGUF`'s Q4_K_M file (the first 25 MB,
+  `scripts/gguf_tokenizer_only.py --keep-tensor-table`). It backs the decision-encoder
+  config and tokenizer tests and the sidecar's Nemotron `systemone` tests. The GPU
+  tests (`*::nemotron_decision_real_model_*`) read the real model from
+  `DECISION_NEMO_GGUF`.
 - Tests that need a real model read its path from `REFLEX_TEST_GGUF`. The nightly
   passes `SPM_GGUF` (a SentencePiece chat model, e.g. TinyLlama-1.1B-Chat) to the
   tests that need one (`ipc_kv_relay_spm_model_*`, `ipc_json_schema_spm_model_*`).

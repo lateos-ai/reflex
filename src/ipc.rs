@@ -90,7 +90,12 @@
 //! prompt: `tokens`, `token_ids`, `logits`) and `shared_tokens`. The caller
 //! turns logits into probabilities (the sidecar's `/v1/systemone`,
 //! docs/design/decision-models.md). Combines with `id` and `timings` only.
-//! Qwen3.5 hybrid models only for now.
+//! Qwen3.5 hybrid models and bidirectional decision models (Nemotron-3.5-Decision)
+//! only; on the latter each prompt is one full read and `shared_tokens` is 0.
+//! A prompt can instead be given as `"parts"`, each encoded on its own and
+//! concatenated: `{"text": ...}` (template text, special tokens parsed),
+//! `{"text": ..., "input": true}` (request text, control-token spellings stay
+//! text) or `{"token": id}`.
 //!
 //! **JSON Schema** (`generate` path only): `json_schema` constrains the output to
 //! one JSON value that validates against the schema, compact but for an optional
@@ -102,7 +107,7 @@
 //! prompt), not with `pin_prefix`/`export_kv` or `candidates`.
 
 use crate::error::ReflexError;
-use crate::model::{LabelPrompt, Model, PinnedPrefix, Resume, System1Candidate};
+use crate::model::{LabelPrompt, Model, PinnedPrefix, PromptPart, Resume, System1Candidate};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Write};
 
@@ -251,11 +256,41 @@ pub struct IpcCandidateResult {
     pub probability: f32,
 }
 
-/// One prompt of a `label_prompts` request.
+/// One prompt of a `label_prompts` request: `prompt` or `parts`, not both.
 #[derive(Debug, Deserialize)]
 pub struct IpcLabelPrompt {
+    #[serde(default)]
     pub prompt: String,
+    #[serde(default)]
+    pub parts: Vec<IpcPromptPart>,
     pub labels: Vec<String>,
+}
+
+/// One part of an [`IpcLabelPrompt`]: `text` (with `input`) or `token`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IpcPromptPart {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub input: bool,
+    #[serde(default)]
+    pub token: Option<u32>,
+}
+
+impl IpcPromptPart {
+    fn to_part(&self) -> Result<PromptPart, ReflexError> {
+        match (&self.text, self.token, self.input) {
+            (Some(t), None, false) => Ok(PromptPart::Text(t.clone())),
+            (Some(t), None, true) => Ok(PromptPart::Input(t.clone())),
+            (None, Some(id), false) => Ok(PromptPart::Token(id)),
+            _ => Err(ReflexError::InvalidInput(
+                "label_prompts: a part is {\"text\"} (optionally with \"input\": true) or \
+                 {\"token\"}"
+                    .to_string(),
+            )),
+        }
+    }
 }
 
 /// One prompt's result on a `label_prompts` request: the raw LM-head logit of
@@ -934,14 +969,21 @@ fn run_label_logits(
     req: &IpcRequest,
 ) -> Result<crate::model::LabelLogits, ReflexError> {
     check_label_fields(req)?;
-    let prompts: Vec<LabelPrompt> = req
+    let prompts = req
         .label_prompts
         .iter()
-        .map(|p| LabelPrompt {
-            prompt: p.prompt.clone(),
-            labels: p.labels.clone(),
+        .map(|p| {
+            Ok(LabelPrompt {
+                prompt: p.prompt.clone(),
+                parts: p
+                    .parts
+                    .iter()
+                    .map(IpcPromptPart::to_part)
+                    .collect::<Result<_, _>>()?,
+                labels: p.labels.clone(),
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, ReflexError>>()?;
     model.label_logits(&prompts)
 }
 

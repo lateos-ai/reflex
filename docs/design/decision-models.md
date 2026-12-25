@@ -31,6 +31,7 @@ GGUF headers of `ggml-org/lev-GGUF`, `ggml-org/OpenJev-GGUF` and
 | OpenJev | `openjev` | `qwen35`, 64 layers, hidden 5120 (Qwen3.8-27B) + vision `mmproj` | 27B | CC BY-NC 4.0 | logits of one label token per option | 1 (text only) |
 | Kev-4B | `kev` | `qwen35` + `cls.output` head | 4B | | scaled dot product of projected hidden states | 2 |
 | Laya, Julia-1 | `laya` | `modern-bert` | 421M, 144M | | head blocks + scorer on one marker token per option | 3 |
+| Nemotron-3.5-Decision-8B | `nvidia-nemotron-decision` | `mistral3`, bidirectional, 34 layers, hidden 4096 | 8.5B | OpenMDW-1.1 | logits of one label token per option at a trailing mask; added in llama.cpp `441c2309` | done, see [nemotron-decision.md](nemotron-decision.md) |
 
 lev and OpenJev are plain `qwen35` files: their tensors are exactly the ones a Qwen3.5
 GGUF has (no extra head, no MTP blocks), and both use the Qwen3.5 tokenizer

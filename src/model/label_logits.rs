@@ -8,6 +8,11 @@
 //! copy of that state, one prompt after another (llama.cpp's
 //! `server_decision_group_tasks`, with every prompt in one group). The prefix is
 //! dropped when the call returns: it never touches the session's pinned prefix.
+//!
+//! A bidirectional decision model (Nemotron-3.5-Decision, `Model::is_decision_encoder`)
+//! runs every prompt as one full read instead: each position sees the whole
+//! prompt, so no prefix state can be shared. A prompt can come as
+//! [`PromptPart`]s, which keep control tokens out of untrusted input text.
 
 use super::prefix::{HybridDeviceState, PrefixSource};
 use super::Model;
@@ -16,10 +21,25 @@ use std::cell::Cell;
 use std::collections::HashMap;
 
 /// One prompt to score, and the labels to read at its last position.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LabelPrompt {
+    /// The prompt as one text, special tokens parsed. Empty when `parts` is set.
     pub prompt: String,
+    /// The prompt as parts, each encoded on its own and concatenated. Empty when
+    /// `prompt` is set.
+    pub parts: Vec<PromptPart>,
     pub labels: Vec<String>,
+}
+
+/// A piece of a [`LabelPrompt`] (llama.cpp's template parts, `441c2309`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PromptPart {
+    /// Template text: special tokens parsed (`Tokenizer::encode`).
+    Text(String),
+    /// Request text: control-token spellings stay text (`Tokenizer::encode_input`).
+    Input(String),
+    /// One token id, e.g. a separator the model was trained with.
+    Token(u32),
 }
 
 /// One prompt's result, in the order of [`LabelPrompt::labels`].
@@ -43,8 +63,9 @@ pub struct LabelLogits {
 /// Most prompts one call may score. Each one is a prefill of its own tokens.
 pub const MAX_LABEL_PROMPTS: usize = 256;
 
-/// Most labels one prompt may read (lev's label table holds 255).
-pub const MAX_LABELS_PER_PROMPT: usize = 255;
+/// Most labels one prompt may read (lev's label table holds 255,
+/// Nemotron-3.5-Decision's `decision.labels` 256).
+pub const MAX_LABELS_PER_PROMPT: usize = 256;
 
 /// Length of the token prefix every prompt starts with, leaving each prompt at
 /// least one token of its own (the logits come from its last position). 0 for
@@ -71,12 +92,17 @@ impl Model {
     /// BOS added if the file asks for one); a label is encoded alone with special
     /// tokens as plain text, and must give exactly one token.
     pub fn label_logits(&self, prompts: &[LabelPrompt]) -> Result<LabelLogits, ReflexError> {
-        self.check_generative()?;
-        let Some(h) = &self.hybrid else {
+        let bidir = self.is_decision_encoder();
+        if !bidir {
+            self.check_generative()?;
+        }
+        if !bidir && self.hybrid.is_none() {
             return Err(ReflexError::UnsupportedArchitecture(
-                "label_logits: only Qwen3.5 hybrid models are supported".to_string(),
+                "label_logits: only Qwen3.5 hybrid models and bidirectional decision models \
+                 are supported"
+                    .to_string(),
             ));
-        };
+        }
         if prompts.is_empty() {
             return Err(ReflexError::InvalidInput(
                 "label_logits: prompts must not be empty".to_string(),
@@ -124,7 +150,7 @@ impl Model {
 
         let mut token_ids = Vec::with_capacity(prompts.len());
         for (i, p) in prompts.iter().enumerate() {
-            let mut ids = self.tokenizer.encode(&p.prompt)?;
+            let mut ids = self.encode_label_prompt(i, p)?;
             if let Some(bos) = self.tokenizer.prompt_bos() {
                 if ids.first() != Some(&bos) {
                     ids.insert(0, bos);
@@ -139,6 +165,10 @@ impl Model {
             token_ids.push(ids);
         }
 
+        if bidir {
+            return self.label_logits_bidir(token_ids, per_prompt_labels);
+        }
+        let h = self.hybrid.as_ref().expect("checked above");
         let shared_tokens = shared_prefix_len(&token_ids);
         let shared = if shared_tokens > 0 {
             let (_hidden, layers, seq_len) =
@@ -171,6 +201,73 @@ impl Model {
         Ok(LabelLogits {
             results,
             shared_tokens,
+        })
+    }
+
+    /// A prompt's tokens, before any BOS: `prompt` encoded whole, or each of
+    /// `parts` encoded on its own.
+    fn encode_label_prompt(&self, i: usize, p: &LabelPrompt) -> Result<Vec<u32>, ReflexError> {
+        if p.parts.is_empty() {
+            return self.tokenizer.encode(&p.prompt);
+        }
+        if !p.prompt.is_empty() {
+            return Err(crate::reflex_err!(
+                InvalidInput,
+                "label_logits: prompt {i} sets both a prompt and parts"
+            ));
+        }
+        let mut ids = Vec::new();
+        for part in &p.parts {
+            match part {
+                PromptPart::Text(t) => ids.extend(self.tokenizer.encode(t)?),
+                PromptPart::Input(t) => ids.extend(self.tokenizer.encode_input(t)?),
+                PromptPart::Token(id) => {
+                    if (*id as usize) >= self.tokenizer.vocab_size() {
+                        return Err(crate::reflex_err!(
+                            InvalidInput,
+                            "label_logits: prompt {i} has token {id}, outside the vocabulary"
+                        ));
+                    }
+                    ids.push(*id);
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    /// [`Self::label_logits`] on a bidirectional decision model: one full read
+    /// per prompt (the dense batched prefill, which runs bidirectional attention
+    /// on an encoder), the final norm on the last row, and the label rows of the
+    /// LM head.
+    fn label_logits_bidir(
+        &self,
+        token_ids: Vec<Vec<u32>>,
+        per_prompt_labels: Vec<Vec<u32>>,
+    ) -> Result<LabelLogits, ReflexError> {
+        let hidden_size = self.cfg.hidden_size;
+        let mut results = Vec::with_capacity(token_ids.len());
+        for (ids, labels) in token_ids.into_iter().zip(per_prompt_labels) {
+            let tokens = ids.len();
+            let (_ids, hidden_batched, _k, _v, _seq_len) =
+                self.prefill_dense_batched_ids(ids, None, 0)?;
+            let hidden = self.last_row(&hidden_batched, tokens, hidden_size)?;
+            let normed = self.rmsnorm(
+                &hidden,
+                self.output_norm.f32()?,
+                1,
+                hidden_size,
+                self.cfg.rmsnorm_eps,
+            )?;
+            let logits = self.gemv_gather_lm_head(&normed, &labels)?;
+            results.push(LabelPromptResult {
+                tokens,
+                label_token_ids: labels,
+                logits,
+            });
+        }
+        Ok(LabelLogits {
+            results,
+            shared_tokens: 0,
         })
     }
 }

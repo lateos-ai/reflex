@@ -9,8 +9,11 @@
 //! raw label-token logits: all of a request's prompts go to it in one IPC
 //! `label_prompts` request, which evaluates their shared token prefix once.
 //!
-//! Phase 1 supports the label-token model types, `openjev` and `lev`. A `kev` or
-//! `laya` model, a model with no `decision.type`, and images get `501`.
+//! Supported are the label-token model types `openjev` and `lev`, and
+//! `nvidia-nemotron-decision` (Nemotron-3.5-Decision, llama.cpp `441c2309`), whose
+//! prompts go to the engine as parts so request text can't form control tokens
+//! (`docs/design/nemotron-decision.md`). A `kev` or `laya` model, a model with no
+//! `decision.type`, and images get `501` (Nemotron: `400`, as in llama.cpp).
 //!
 //! Request JSON is parsed into [`Json`], which keeps object keys in the order they
 //! were written (`serde_json::Value` sorts them): questions are answered, options
@@ -281,6 +284,94 @@ fn write_json(out: &mut String, v: &Json) {
     }
 }
 
+/// A float as Python's `repr` writes it (llama.cpp's `decision_py_float`): the
+/// fewest digits that read back the same, positional from 1e-4 to below 1e16
+/// with at least one decimal (`1.0`, `0.0001`, `1250.5`), else
+/// `d.ddde[+-]XX` (`1e-05`, `1.5e+16`).
+pub fn format_float_py(x: f64) -> String {
+    if !x.is_finite() {
+        // Not valid JSON; a request can't carry one.
+        return if x.is_nan() {
+            "NaN".to_string()
+        } else if x > 0.0 {
+            "Infinity".to_string()
+        } else {
+            "-Infinity".to_string()
+        };
+    }
+    // Rust's `{:e}` is the shortest round-trip form, e.g. "-1.25e3", "5e-7".
+    let sci = format!("{x:e}");
+    let (mantissa, exp) = sci.split_once('e').expect("{:e} has an exponent");
+    let exp: i32 = exp.parse().expect("exponent is an integer");
+    let sign = if mantissa.starts_with('-') { "-" } else { "" };
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let n = digits.len() as i32;
+    if !(-4..16).contains(&exp) {
+        let rest = if n > 1 {
+            format!(".{}", &digits[1..])
+        } else {
+            String::new()
+        };
+        let esign = if exp < 0 { '-' } else { '+' };
+        return format!("{sign}{}{rest}e{esign}{:02}", &digits[..1], exp.abs());
+    }
+    if exp >= n - 1 {
+        return format!("{sign}{digits}{}.0", "0".repeat((exp - (n - 1)) as usize));
+    }
+    if exp >= 0 {
+        let (int, frac) = digits.split_at(exp as usize + 1);
+        return format!("{sign}{int}.{frac}");
+    }
+    format!("{sign}0.{}{digits}", "0".repeat((-exp - 1) as usize))
+}
+
+/// Python's `json.dumps(v, ensure_ascii=False)` with separators `", "` and
+/// `": "`, keys in insertion order (llama.cpp's `decision_py_dumps(val, -1, ", ",
+/// ": ", false)`). Strings escape as [`write_json_str`] does.
+pub fn py_dumps(v: &Json) -> Result<String, String> {
+    let mut out = String::new();
+    write_py(&mut out, v, 0)?;
+    Ok(out)
+}
+
+fn write_py(out: &mut String, v: &Json, level: usize) -> Result<(), String> {
+    if level >= PY_DUMPS_MAX_DEPTH {
+        return Err(format!(
+            "JSON is nested more than {PY_DUMPS_MAX_DEPTH} levels deep"
+        ));
+    }
+    match v {
+        Json::Null => out.push_str("null"),
+        Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Json::Int(i) => out.push_str(&i.to_string()),
+        Json::Float(f) => out.push_str(&format_float_py(*f)),
+        Json::Str(s) => write_json_str(out, s),
+        Json::Arr(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_py(out, item, level + 1)?;
+            }
+            out.push(']');
+        }
+        Json::Obj(items) => {
+            out.push('{');
+            for (i, (k, item)) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_json_str(out, k);
+                out.push_str(": ");
+                write_py(out, item, level + 1)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
 /// A JSON array or object handed to the template: keeps its key order for
 /// iteration and for the `tojson` filter.
 #[derive(Debug)]
@@ -375,6 +466,12 @@ pub enum DecisionType {
     /// Like `OpenJev` with lev's labels, two variants for a choice, and `noul`
     /// read from a 9-step rating scale.
     Lev,
+    /// `nvidia-nemotron-decision` (Nemotron-3.5-Decision, llama.cpp `441c2309`):
+    /// a bidirectional `mistral3` read of `{"state", "question", "options"}` in
+    /// Python `json.dumps` form, the state and question parts split by the
+    /// state-end token, option logits read at the trailing mask token. The
+    /// labels come from `{arch}.decision.labels`.
+    Nemotron,
 }
 
 impl DecisionType {
@@ -382,6 +479,7 @@ impl DecisionType {
         match self {
             DecisionType::OpenJev => "openjev",
             DecisionType::Lev => "lev",
+            DecisionType::Nemotron => "nvidia-nemotron-decision",
         }
     }
 }
@@ -406,6 +504,37 @@ pub struct DecisionModel {
     label_texts: Vec<String>,
     /// OpenJev lists a `noul` question's options as `[true, false]`.
     noul_true_first: bool,
+    /// Nemotron only: the token between the state and question parts, and its
+    /// spelling (for the prompt text the limits and the audit log see).
+    state_end: Option<(u32, String)>,
+}
+
+/// The `decision_content` stand-in [`DecisionModel::template_pieces`] renders the
+/// template with, to find the template text around the content.
+const CONTENT_MARK: &str = "\u{F0002}reflex-decision-content\u{F0003}";
+
+/// llama.cpp's limit on nested JSON in a decision prompt (`RECURSIVE_LIMIT`).
+const PY_DUMPS_MAX_DEPTH: usize = 128;
+
+/// One part of an engine prompt (IPC `label_prompts[].parts`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PromptPart {
+    /// Template text: the engine parses special tokens in it.
+    Text(String),
+    /// Request text: control-token spellings stay text.
+    Input(String),
+    /// One token id.
+    Token(u32),
+}
+
+impl PromptPart {
+    fn to_ipc(&self) -> serde_json::Value {
+        match self {
+            PromptPart::Text(t) => serde_json::json!({ "text": t }),
+            PromptPart::Input(t) => serde_json::json!({ "text": t, "input": true }),
+            PromptPart::Token(id) => serde_json::json!({ "token": id }),
+        }
+    }
 }
 
 /// The letters OpenJev's template labels options with.
@@ -478,6 +607,7 @@ pub fn from_meta(meta: &GgufMeta) -> Support {
     let kind = match type_name {
         "openjev" => DecisionType::OpenJev,
         "lev" => DecisionType::Lev,
+        "nvidia-nemotron-decision" => DecisionType::Nemotron,
         "kev" | "laya" => {
             return Support::Unsupported(format!(
                 "decision model type \"{type_name}\" is not supported yet"
@@ -523,7 +653,45 @@ pub fn from_meta(meta: &GgufMeta) -> Support {
             }
             (labels.clone(), labels, false)
         }
+        DecisionType::Nemotron => {
+            let labels: Vec<String> = meta
+                .get_string_array(&format!("{prefix}labels"))
+                .unwrap_or_default()
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            if labels.len() < 2 {
+                return Support::Unsupported(
+                    "decision model requires a mask token and at least two labels".to_string(),
+                );
+            }
+            (labels.clone(), labels, false)
+        }
     };
+
+    // Nemotron: the mask token the answer is read at, and the state-end token.
+    let mut state_end = None;
+    let mut mask_text = None;
+    if kind == DecisionType::Nemotron {
+        let tokens = meta
+            .get_string_array("tokenizer.ggml.tokens")
+            .unwrap_or_default();
+        let Some(mask) = meta
+            .get_u64("tokenizer.ggml.mask_token_id")
+            .filter(|&m| (m as usize) < tokens.len())
+        else {
+            return Support::Unsupported(
+                "decision model requires a mask token and at least two labels".to_string(),
+            );
+        };
+        mask_text = Some(tokens[mask as usize].to_string());
+        if let Some(sep) = meta.get_u64(&format!("{prefix}state_end_token_id")) {
+            if sep as usize >= tokens.len() || sep == mask {
+                return Support::Unsupported("invalid decision state-end token".to_string());
+            }
+            state_end = Some((sep as u32, tokens[sep as usize].to_string()));
+        }
+    }
 
     let mut env = Environment::new();
     // llama.cpp's Jinja engine defaults, as for chat templates.
@@ -535,14 +703,35 @@ pub fn from_meta(meta: &GgufMeta) -> Support {
     if let Err(e) = env.add_template_owned(TEMPLATE_NAME, source.to_string()) {
         return Support::Unsupported(format!("the systemone template failed to compile: {e}"));
     }
-    Support::Ready(Box::new(DecisionModel {
+    let model = DecisionModel {
         kind,
         env,
         temperatures,
         labels,
         label_texts,
         noul_true_first,
-    }))
+        state_end,
+    };
+    if let Some(mask) = mask_text {
+        // Every prompt must end with the one mask token (llama.cpp checks the
+        // tokens; request text can't add one, the engine keeps its control-token
+        // spellings as text).
+        let last = if model.state_end.is_some() {
+            "question"
+        } else {
+            "full"
+        };
+        match model.template_pieces(last) {
+            Ok((_, after)) if after.ends_with(&mask) => {}
+            Ok(_) => {
+                return Support::Unsupported(
+                    "decision prompt requires a single trailing mask token".to_string(),
+                )
+            }
+            Err(e) => return Support::Unsupported(e),
+        }
+    }
+    Support::Ready(Box::new(model))
 }
 
 // ---------------------------------------------------------------------------
@@ -610,9 +799,15 @@ impl DecisionModel {
     /// `parse_state` do, then refuses images.
     pub fn parse(&self, body: &Json) -> Result<Parsed, RequestError> {
         let invalid = |m: String| RequestError::Invalid(m);
+        let nemotron = self.kind == DecisionType::Nemotron;
         // A body that is not an object has no "state" (as in llama.cpp, whose
-        // `contains` is false on a non-object).
-        let Some(state) = body.get_non_null("state") else {
+        // `contains` is false on a non-object). Nemotron takes a null state.
+        let state = if nemotron {
+            body.get("state")
+        } else {
+            body.get_non_null("state")
+        };
+        let Some(state) = state else {
             return Err(invalid("\"state\" must be provided".to_string()));
         };
         let questions_json = match body.get("questions") {
@@ -633,29 +828,55 @@ impl DecisionModel {
         let mut questions = Vec::with_capacity(questions_json.len());
         for (id, q) in questions_json {
             let err = |m: &str| invalid(format!("questions.{id}: {m}"));
-            if !matches!(q, Json::Obj(_)) {
+            let Json::Obj(fields) = q else {
                 return Err(err("must be an object"));
+            };
+            if nemotron {
+                if id.is_empty() || q.get("instructions").is_none() {
+                    return Err(err("a question name and instructions are required"));
+                }
+                if let Some((field, _)) = fields
+                    .iter()
+                    .find(|(k, _)| !matches!(k.as_str(), "type" | "instructions" | "criteria"))
+                {
+                    return Err(err(&format!("unsupported field: {field}")));
+                }
             }
-            let Some(instructions) = q.get_non_null("instructions") else {
+            let instructions = if nemotron {
+                q.get("instructions")
+            } else {
+                q.get_non_null("instructions")
+            };
+            let Some(instructions) = instructions else {
                 return Err(err("\"instructions\" must be provided"));
             };
             let criteria = q.get("criteria").cloned().unwrap_or(Json::Null);
+            // Nemotron's score levels go up to the label count, others' to 10.
+            let max_levels = if nemotron { self.n_options_max() } else { 10 };
             let (kind, options) = match q.get("type").and_then(Json::as_str).unwrap_or("") {
                 "choice" => match &criteria {
-                    Json::Obj(items) if !items.is_empty() => (
-                        QuestionType::Choice,
-                        items
-                            .iter()
-                            .map(|(k, d)| DecisionOption {
-                                key: k.clone(),
-                                description: d.clone(),
-                            })
-                            .collect::<Vec<_>>(),
-                    ),
+                    Json::Obj(items) if !items.is_empty() => {
+                        if nemotron && items.iter().any(|(k, _)| k.is_empty()) {
+                            return Err(err("option keys must be non-empty"));
+                        }
+                        if nemotron && items.len() < 2 {
+                            return Err(err("\"criteria\" must have at least 2 options"));
+                        }
+                        (
+                            QuestionType::Choice,
+                            items
+                                .iter()
+                                .map(|(k, d)| DecisionOption {
+                                    key: k.clone(),
+                                    description: d.clone(),
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                    }
                     _ => return Err(err("\"criteria\" must be a non-empty object")),
                 },
                 "score" => match &criteria {
-                    Json::Arr(levels) if (2..=10).contains(&levels.len()) => (
+                    Json::Arr(levels) if (2..=max_levels).contains(&levels.len()) => (
                         QuestionType::Score,
                         levels
                             .iter()
@@ -666,17 +887,38 @@ impl DecisionModel {
                             })
                             .collect(),
                     ),
-                    _ => return Err(err("\"criteria\" must be an array of 2 to 10 levels")),
+                    _ => {
+                        return Err(err(&format!(
+                            "\"criteria\" must be an array of 2 to {max_levels} levels"
+                        )))
+                    }
                 },
                 "noul" => {
                     if !matches!(criteria, Json::Null | Json::Obj(_)) {
                         return Err(err("\"criteria\" must be an object"));
                     }
+                    if let (true, Json::Obj(items)) = (nemotron, &criteria) {
+                        if items.iter().any(|(k, _)| k != "false" && k != "true") {
+                            return Err(err(
+                                "\"criteria\" may only describe \"false\" and \"true\"",
+                            ));
+                        }
+                    }
                     let mut options: Vec<DecisionOption> = ["false", "true"]
                         .iter()
-                        .map(|k| DecisionOption {
+                        .map(|&k| DecisionOption {
                             key: k.to_string(),
-                            description: criteria.get(k).cloned().unwrap_or(Json::Null),
+                            description: match criteria.get(k) {
+                                Some(d) => d.clone(),
+                                // Nemotron's defaults (llama.cpp `parse_questions`).
+                                None if nemotron && k == "true" => {
+                                    Json::Str("Yes, the condition holds.".to_string())
+                                }
+                                None if nemotron => {
+                                    Json::Str("No, the condition does not hold.".to_string())
+                                }
+                                None => Json::Null,
+                            },
                         })
                         .collect();
                     if self.noul_true_first {
@@ -701,8 +943,28 @@ impl DecisionModel {
             });
         }
 
-        let n_images = count_images(body, state)?;
-        if n_images > 0 {
+        if nemotron {
+            // llama.cpp's `parse_state` for text decisions: no other top-level
+            // field (so no images), and `assets` only as an empty object.
+            if let Json::Obj(items) = body {
+                for (key, value) in items {
+                    match key.as_str() {
+                        "assets" if matches!(value, Json::Obj(a) if a.is_empty()) => {}
+                        "assets" => {
+                            return Err(invalid(
+                                "\"assets\" must be an empty object for text decisions".to_string(),
+                            ))
+                        }
+                        "state" | "questions" | "model" => {}
+                        other => {
+                            return Err(invalid(format!(
+                                "unsupported field for text decisions: {other}"
+                            )))
+                        }
+                    }
+                }
+            }
+        } else if count_images(body, state)? > 0 {
             return Err(RequestError::ImagesUnsupported);
         }
         Ok(Parsed {
@@ -776,6 +1038,99 @@ impl DecisionModel {
             .get_template(TEMPLATE_NAME)
             .and_then(|t| t.render(MjValue::from(ctx)))
             .map_err(|e| format!("systemone template failed to render: {e}"))
+    }
+
+    /// The template text before and after `decision_content` when it renders
+    /// `decision_part = part` (llama.cpp splits the rendered prompt into template
+    /// and input parts the same way).
+    fn template_pieces(&self, part: &str) -> Result<(String, String), String> {
+        let ctx: std::collections::BTreeMap<&str, MjValue> = [
+            ("decision_part", MjValue::from(part)),
+            ("decision_content", MjValue::from(CONTENT_MARK)),
+        ]
+        .into_iter()
+        .collect();
+        let out = self
+            .env
+            .get_template(TEMPLATE_NAME)
+            .and_then(|t| t.render(MjValue::from(ctx)))
+            .map_err(|e| format!("systemone template failed to render: {e}"))?;
+        let mut it = out.split(CONTENT_MARK);
+        match (it.next(), it.next(), it.next()) {
+            (Some(before), Some(after), None) => Ok((before.to_string(), after.to_string())),
+            _ => Err("the systemone template must print decision_content exactly once".to_string()),
+        }
+    }
+
+    /// A Nemotron question's prompt (llama.cpp's `fill_task_nemotron`): the
+    /// state part, the state-end token, then the question part, which ends with
+    /// the mask token. The content of the two parts is one JSON object in Python
+    /// `json.dumps` form, `{"state": ..., "question": ..., "options": [{"code",
+    /// "label", "meaning"}, ...]}`, cut after the state.
+    pub fn render_parts(&self, state: &Json, q: &Question) -> Result<Vec<PromptPart>, String> {
+        let options = q
+            .options
+            .iter()
+            .zip(&self.label_texts)
+            .map(|(o, code)| {
+                Json::Obj(vec![
+                    ("code".to_string(), Json::Str(code.clone())),
+                    ("label".to_string(), Json::Str(o.key.clone())),
+                    ("meaning".to_string(), o.description.clone()),
+                ])
+            })
+            .collect();
+        let mut prefix = py_dumps(&Json::Obj(vec![("state".to_string(), state.clone())]))?;
+        prefix.pop(); // leave the outer object open
+        let suffix = py_dumps(&Json::Obj(vec![
+            ("question".to_string(), q.instructions.clone()),
+            ("options".to_string(), Json::Arr(options)),
+        ]))?;
+        let suffix = format!(", {}", &suffix[1..]);
+
+        let mut parts = Vec::new();
+        match &self.state_end {
+            None => self.push_part(&mut parts, "full", prefix + &suffix)?,
+            Some((id, _)) => {
+                self.push_part(&mut parts, "state", prefix)?;
+                parts.push(PromptPart::Token(*id));
+                self.push_part(&mut parts, "question", suffix)?;
+            }
+        }
+        Ok(parts)
+    }
+
+    fn push_part(
+        &self,
+        parts: &mut Vec<PromptPart>,
+        part: &str,
+        content: String,
+    ) -> Result<(), String> {
+        // Transformers drops its private marking characters from user input.
+        let content = content.replace(['\u{F0000}', '\u{F0001}'], "");
+        let (before, after) = self.template_pieces(part)?;
+        for p in [
+            PromptPart::Text(before),
+            PromptPart::Input(content),
+            PromptPart::Text(after),
+        ] {
+            if !matches!(&p, PromptPart::Text(t) | PromptPart::Input(t) if t.is_empty()) {
+                parts.push(p);
+            }
+        }
+        Ok(())
+    }
+
+    /// The text of `parts`, with each token as its spelling: what the request
+    /// limits and the audit log see.
+    fn parts_text(&self, parts: &[PromptPart]) -> String {
+        parts
+            .iter()
+            .map(|p| match p {
+                PromptPart::Text(t) | PromptPart::Input(t) => t.as_str(),
+                PromptPart::Token(_) => self.state_end.as_ref().map_or("", |(_, s)| s.as_str()),
+            })
+            .collect()
     }
 
     /// The temperature for this question: `"<type>.<bucket>"`, then `"<type>"`,
@@ -1037,21 +1392,38 @@ pub struct SystemOneResponse {
 
 /// Every variant of every question, in order: what goes to the engine.
 pub struct Plan {
+    /// Each prompt's text (for a parts prompt, the parts' text with each token
+    /// as its spelling): what the request limits and the audit log see.
     pub prompts: Vec<String>,
+    /// Per prompt: empty when the text goes to the engine whole, else the parts
+    /// it goes as (Nemotron).
+    pub parts: Vec<Vec<PromptPart>>,
     pub labels: Vec<Vec<String>>,
 }
 
 impl DecisionModel {
     pub fn plan(&self, parsed: &Parsed) -> Result<Plan, String> {
         let mut prompts = Vec::new();
+        let mut parts = Vec::new();
         let mut labels = Vec::new();
         for q in &parsed.questions {
             for variant in 0..self.n_variants(q) {
-                prompts.push(self.render(&parsed.state, q, variant)?);
+                if self.kind == DecisionType::Nemotron {
+                    let p = self.render_parts(&parsed.state, q)?;
+                    prompts.push(self.parts_text(&p));
+                    parts.push(p);
+                } else {
+                    prompts.push(self.render(&parsed.state, q, variant)?);
+                    parts.push(Vec::new());
+                }
                 labels.push(self.labels_for(q));
             }
         }
-        Ok(Plan { prompts, labels })
+        Ok(Plan {
+            prompts,
+            parts,
+            labels,
+        })
     }
 
     /// The IPC `label_prompts` request for `plan`.
@@ -1059,8 +1431,17 @@ impl DecisionModel {
         let prompts: Vec<serde_json::Value> = plan
             .prompts
             .iter()
+            .zip(&plan.parts)
             .zip(&plan.labels)
-            .map(|(p, l)| serde_json::json!({"prompt": p, "labels": l}))
+            .map(|((p, parts), l)| {
+                if parts.is_empty() {
+                    serde_json::json!({"prompt": p, "labels": l})
+                } else {
+                    let parts: Vec<serde_json::Value> =
+                        parts.iter().map(PromptPart::to_ipc).collect();
+                    serde_json::json!({"parts": parts, "labels": l})
+                }
+            })
             .collect();
         serde_json::json!({ "label_prompts": prompts })
     }
