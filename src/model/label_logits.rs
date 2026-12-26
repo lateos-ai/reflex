@@ -248,9 +248,7 @@ impl Model {
         let mut results = Vec::with_capacity(token_ids.len());
         for (ids, labels) in token_ids.into_iter().zip(per_prompt_labels) {
             let tokens = ids.len();
-            let (_ids, hidden_batched, _k, _v, _seq_len) =
-                self.prefill_dense_batched_ids(ids, None, 0)?;
-            let hidden = self.last_row(&hidden_batched, tokens, hidden_size)?;
+            let hidden = self.decision_read(&ids)?;
             let normed = self.rmsnorm(
                 &hidden,
                 self.output_norm.f32()?,

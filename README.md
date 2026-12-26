@@ -15,6 +15,19 @@ that is ~0.58 s wall clock. [Phase breakdown](docs/benchmarks.md#current-default
 see [f16 weight storage](docs/benchmarks.md#f16-weight-storage) and
 [QR as the default](docs/design/quantized-resident-weights.md#qr-as-the-default-2026-10-20).
 
+**About 2x faster than llama.cpp from a cold process**, on the same GPU with the same
+GGUF. llama.cpp also ships precompiled kernels, so it is the fair comparison:
+
+| Cold process to first result (T4) | Reflex | llama.cpp | |
+|---|---|---|---|
+| Qwen3-0.6B, first token (`llama-simple`) | **0.47 s** | 0.965 s | 2.05x |
+| Nemotron-3.5-Decision-8B `Q4_K_M`, first `/v1/systemone` answer | **1.60 s** | 3.11 s | 1.9x |
+| lev `Q8_0` (decision model), first `/v1/systemone` answer | **1.71 s** | 3.51 s | 2.05x |
+
+This is the one axis Reflex competes on. Once warm, llama.cpp is as fast or faster:
+160 ms vs 189 ms per Nemotron request, and 300 ms vs 330 ms on lev. Reflex does not
+chase steady-state throughput. Methodology for each row is in [How it compares](#how-it-compares).
+
 > **Architectural boundary.** Reflex is a local execution engine for single-tenant
 > decisions: one request at a time, no scheduler, no batching, no network server inside
 > the engine. HTTP is a separate sidecar ([`sidecar/openai-adapter`](sidecar/openai-adapter/README.md))
@@ -107,6 +120,7 @@ up each use case ([presets](.runpod/README.md#presets)).
 | Gemma 4 dense, text only (`gemma4`) | Gemma 4 12B-it and 31B-it `Q8_0` (31B runs on a 48 GB card with QR; the `f16` opt-out needs ~80 GB)†; a synthetic fixture. E2B/E4B and 26B-A4B are not supported. Gemma 1/2/3 (`gemma`, `gemma2`, `gemma3`) are not supported |
 | Text embeddings: Nemotron-3.5-Embed (`mistral3`, bidirectional) | Nemotron-3.5-Embed-1B `BF16`/`Q8_0`/`Q4_K_M` (vs HF `transformers`); a synthetic fixture. Images (the `mmproj` file), pooling other than mean and Ministral 3 chat models are not supported. See [docs/reference.md](docs/reference.md#embeddings) |
 | Decision models: lev, OpenJev (`qwen35` with `decision.type` `lev`/`openjev`) | ggml-org's lev `Q8_0` (f16 weights) and llama.cpp's tiny OpenJev test model, vs llama.cpp's `/v1/systemone`. Text only; `kev` and `laya` models are not supported. Served by the sidecar's `POST /v1/systemone`; see [docs/reference.md](docs/reference.md#decision-models) |
+| Decision model: Nemotron-3.5-Decision (`mistral3`, bidirectional, `decision.type` `nvidia-nemotron-decision`) | NVIDIA-Nemotron-3.5-Decision-8B `Q4_K_M` on a T4, vs llama.cpp `441c2309`'s `/v1/systemone` with f32 activations. The state-sharing throughput layout is not supported. See [docs/design/nemotron-decision.md](docs/design/nemotron-decision.md) |
 
 † Supported for completeness on 48–80 GB cards (Gemma 4 12B also fits 24 GB with QR).
 Reflex is built for small models that cold-start in under a second; every cold-start
@@ -128,11 +142,13 @@ embeddings were compared with HF `transformers` by cosine similarity.
 
 ## How it compares
 
-Cold starts measured from outside the process (process launch to exit),
-`Qwen3-0.6B-Q4_K_M`. Each row gives its own date, GPU and Reflex weight mode; rows from
-different dates or GPUs don't compare with each other. The llama.cpp, Ollama and vLLM
-rows time `reflex generate` to its first token, the metric every engine shares; the
-headline above times `system1` scoring.
+Cold starts are measured from outside the process (process launch to exit), on
+`Qwen3-0.6B-Q4_K_M` unless a row names another model. Each row gives its own date, GPU
+and Reflex weight mode; rows from different dates or GPUs don't compare with each
+other. The Qwen3 rows for llama.cpp, Ollama and vLLM time `reflex generate` to its first
+token, the metric every engine shares; the headline above times `system1` scoring. The
+decision-model rows time a server from process launch to its first HTTP answer: Reflex's
+sidecar with its engine against `llama-server`, polling every 10 ms.
 
 | vs. | Result | Measured | Caveat |
 |---|---|---|---|
@@ -142,6 +158,8 @@ headline above times `system1` scoring.
 | vLLM | Reflex **48–150x faster** (0.83 s vs. 39.8–127.3 s) | 2026-09-29, T4, `f32` | CUDA-graph capture and `torch.compile` at startup; ran from safetensors; not re-measured on QR |
 | vLLM on Runpod serverless | Reflex **~3.4x faster** (42–44 s vs. ~150 s) | 2026-09-26, RTX A4500, `f32` | Mostly platform provisioning; vLLM also downloaded `bf16` weights |
 | llama.cpp server on Runpod serverless | Engine load **~1.9x faster** (0.49 s vs. 0.95 s, n=5 each); end-to-end inconclusive | 2026-10-01/02, L4, `f32` | Platform overhead (24–73 s even for Reflex) swamps the difference; [details](docs/runpod-llamacpp-comparison.md#results) |
+| llama.cpp `llama-server`, Nemotron-3.5-Decision-8B `Q4_K_M` | Reflex **1.9x faster** to the first `/v1/systemone` answer (1.60 s vs. 3.11 s median, n=10 each) | 2026-12-26, T4, QR | Sidecar plus engine vs. llama-server, page cache warm; warm requests 189 ms vs. 160 ms (llama.cpp faster, on 8-bit activations); [details](docs/design/nemotron-decision.md#against-llamacpp) |
+| llama.cpp `llama-server`, lev `Q8_0` | Reflex **2.05x faster** to the first `/v1/systemone` answer (1.71 s vs. 3.51 s, n=5 each) | 2026-10-24, T4, `f16` | Same setup; warm 330 ms vs. 300 ms; [details](docs/design/decision-models.md#results) |
 | TypeSafe Jev (managed API) | Reflex **1.1–2.0x slower** (0.63 s vs. 0.31–0.57 s) | 2026-10-01, T4, `f32`, `system1` | Jev is always warm; Reflex starts a process each time |
 
 In the 2026-10-30 session Reflex's own first-token timer read 379 ms p50; the rest of

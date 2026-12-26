@@ -412,3 +412,36 @@ fn nemotron_embed_real_model_matches_hf_reference() {
     let model = load(&path, WeightsDtype::F16);
     assert_matches_refs(&model, &refs, f16_floor, "f16 weights");
 }
+
+/// `decision_read` (the last layer on the last row only) gives the last row
+/// of the full batched read, up to summation order: 1-row matmuls take the
+/// GEMV path, and with f16 weights its activations aren't rounded to f16.
+/// Lengths around the tiled-attention crossover and past the fixture's
+/// original context (YaRN, query temperature at the last position).
+#[test]
+#[ignore]
+fn encoder_decision_read_matches_full_read_last_row() {
+    let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+    for (weights, tol) in [(WeightsDtype::F32, 1e-5), (WeightsDtype::F16, 2e-3)] {
+        let model = fixture(weights);
+        let vocab = model.tokenizer.vocab_size() as u32;
+        let hidden = model.cfg.hidden_size;
+        for len in [1usize, 5, 63, 64, 139, 200] {
+            let ids: Vec<u32> = (0..len).map(|_| rng.gen_range(0..vocab)).collect();
+            let (_ids, full, _k, _v, _seq_len) = model
+                .prefill_dense_batched_ids(ids.clone(), None, 0)
+                .expect("full read");
+            let full = download(&model, &full);
+            let want: Vec<f64> = full[(len - 1) * hidden..]
+                .iter()
+                .map(|&x| f64::from(x))
+                .collect();
+            let got = download(&model, &model.decision_read(&ids).expect("decision read"));
+            let err = rel_l2_err(&got, &want);
+            assert!(
+                err < tol,
+                "{weights:?} len {len}: rel L2 {err:e} >= {tol:e}"
+            );
+        }
+    }
+}

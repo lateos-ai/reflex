@@ -578,6 +578,37 @@ Decode didn't move (29/33-token bucket, tok/s, step 5 against master: A10G Qwen3
 289-291 vs 291-292, Mistral 66.0 vs 66.0; T4 Qwen3-0.6B 203-204 vs 203-204, Mistral
 31.7-31.8 vs 31.8).
 
+## Step 6: last-block tiles and two blocks per T4 SM (2026-12-26)
+
+Found while profiling Nemotron-3.5-Decision-8B's warm reads on a T4
+([nemotron-decision.md](nemotron-decision.md#warm-latency-2026-12-26)). Both changes
+are bit-identical.
+- **Last row block.** A GEMM whose rows aren't a multiple of the block's 16·MT ran
+  MMAs on padding in its last row block: 139 rows are three 64-row blocks, and the
+  third did four m16 tiles for 11 rows. `gemm_q_mma_entry` now runs each block with
+  the instantiation that has just enough tiles (`live`, as the wide tile already
+  computed), chosen once per block. A branch per tile inside the k loop instead was
+  20% slower on the T4.
+- **Half-stage activations below sm_80.** The 64-row narrow tile staged a whole
+  super-block of activations (64 × 264 halves, 33.8 KB) next to the weight rows, 43 KB
+  for Q4_K, so a T4 SM (64 KB of shared memory) ran one 4-warp block and its
+  dequantization and MMAs barely overlapped. Below sm_80 the activations now come in
+  two halves of 128 columns (26.6 KB a block, two per SM), in the same k order.
+  sm_80+ keeps the whole-super-block stage (not re-measured there). Q6_K, at 32.8 KB,
+  still runs one block per SM. A quarter stage, which would fit two Q6_K blocks or
+  three Q4_K ones, was no faster.
+
+T4, Nemotron-3.5-Decision-8B Q4_K_M, one warm read (`reflex stdio`, p50 of 10, two
+interleaved rounds):
+
+| rows | before | last-block tiles | + half stages |
+|---|---|---|---|
+| 139 | 222-229 ms | 207-210 ms | 185-190 ms (with readout pruning) |
+| 150/155/160 (three reads) | 693-707 ms | 666-674 ms | 600-609 ms (with readout pruning) |
+
+The sm_75 row caps (384 for Q4_K, 256 for Q6_K) were swept with the old kernel and not
+re-swept.
+
 ## Order of work
 
 1. `build.rs` per-file minimum arch; empty kernel module that loads lazily; dispatch

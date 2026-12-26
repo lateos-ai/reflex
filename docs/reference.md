@@ -411,9 +411,14 @@ Design, numerics and results: [design/embeddings.md](design/embeddings.md).
 A decision model answers typed questions about a piece of text in one forward pass per
 question, with no generation: each answer is a probability distribution over the
 options, read from the logits of one label token per option at the end of the prompt.
-Supported: the label-token types on the Qwen3.5 hybrid path, `lev` (ggml-org's
-`lev-GGUF`) and `openjev` (OpenJev's text input). `kev` and `laya` models and images are
-not supported yet.
+Supported:
+- the label-token types on the Qwen3.5 hybrid path: `lev` (ggml-org's `lev-GGUF`) and
+  `openjev` (OpenJev's text input);
+- `nvidia-nemotron-decision` (NVIDIA-Nemotron-3.5-Decision-8B), a bidirectional
+  `mistral3` model that reads the labels at a trailing mask token
+  ([design](design/nemotron-decision.md)).
+
+`kev` and `laya` models and images are not supported yet.
 
 | surface | how |
 |---|---|
@@ -439,7 +444,12 @@ prompt in one IPC request and turns the logits into answers. The engine request:
 - **Prompts** are encoded like every other prompt (special-token text parsed). Each
   label is encoded alone, with special-token text as plain text, and must be exactly
   one token; anything else fails the request with `invalid_input`. At most 256 prompts
-  and 255 labels per prompt.
+  and 256 labels per prompt.
+- **Parts:** instead of `"prompt"`, a prompt can be `"parts"`, a list of
+  `{"text": ...}` (special-token text parsed), `{"text": ..., "input": true}` (request
+  text: control-token spellings stay plain text) and `{"token": <id>}`. Each part is
+  encoded on its own and the results are joined. The sidecar sends Nemotron prompts
+  this way, so text in a request can never become the mask or a separator token.
 - **Results** come back in prompt order: `tokens` is the prompt's full length,
   `token_ids` the labels' tokens, `logits` their raw LM-head logits at the last
   position (no temperature, no softmax).
@@ -449,14 +459,22 @@ prompt in one IPC request and turns the logits into answers. The engine request:
   lives only for the request: the session's [pinned prefix](#kv-cache-files) is
   untouched, and `label_prompts` doesn't combine with `pin_prefix`/`use_pinned`.
 - **Combines with** `id` and `timings` only; any other field fails with
-  `invalid_input`. Architectures other than Qwen3.5 hybrid fail with
-  `unsupported_architecture`.
-- **Speed:** on a T4, the support-ticket example on lev `Q8_0` (283 evaluated tokens)
-  takes 330 ms warm (llama-server: 300 ms) and 1.7 s from process start to the first
-  answer (llama-server: 3.5 s).
+  `invalid_input`. Architectures other than Qwen3.5 hybrid and a decision encoder fail
+  with `unsupported_architecture`.
+- **Decision encoders** (Nemotron) share nothing between prompts, because every token
+  sees the question: each prompt is one full bidirectional read, and `shared_tokens`
+  is 0.
+- **Speed (T4):**
 
-Prompts, tokens and probabilities match llama.cpp on lev and on two small test models;
-design and results: [design/decision-models.md](design/decision-models.md).
+  | | warm | process start to first answer |
+  |---|---|---|
+  | lev `Q8_0`, support-ticket example (283 evaluated tokens) | 330 ms (llama-server: 300 ms) | 1.7 s (llama-server: 3.5 s) |
+  | Nemotron-3.5-Decision-8B `Q4_K_M`, the GGUF card's example | 189 ms (llama-server: 160 ms) | 1.60 s (llama-server: 3.11 s) |
+
+Prompts, tokens and probabilities match llama.cpp on lev, Nemotron-3.5-Decision-8B and
+two small test models. Design and results:
+[design/decision-models.md](design/decision-models.md) and
+[design/nemotron-decision.md](design/nemotron-decision.md).
 
 ## KV cache files
 
