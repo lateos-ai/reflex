@@ -269,11 +269,33 @@ Tried and dropped:
 - Matching stock llama.cpp on one question would need 8-bit activations. That changes
   the numerics this model is checked against: stock and matched llama.cpp differ by
   6.8e-3 on the rich-state request.
-- Attention is 10 ms of a read against llama.cpp's 2.9 ms. On long states it dominates:
-  at 3035 tokens it takes 3.1 s of Reflex's 5.1 s read, while llama.cpp's whole read is
-  2.97 s (`-ub 3072`). A tensor-core bidirectional prefill attention is the next lever
-  there.
+- Attention was 10 ms of a read against llama.cpp's 2.9 ms. On long states it
+  dominated: at 3035 tokens it took 3.1 s of Reflex's 5.1 s read, while llama.cpp's whole
+  read is 2.97 s (`-ub 3072`). Done since, see "Long states" below.
 - One cast per matmul: Q, K and V share an input, and so do gate and up (~2 ms).
+
+## Long states (2026-12-25)
+
+Bidirectional prefill attention now runs on tensor cores (`attention_mma_bidir.cu`,
+[bidir-mma-attention.md](bidir-mma-attention.md)): Q/K/V/P in f16, f32 accumulation and
+softmax. Same T4 and file, warm, base and new side by side over `reflex stdio`, n = 10,
+interleaved:
+
+| request | rows | attention (GPU) | warm request |
+|---|---:|---:|---:|
+| card request | 139 | 11.7 → 1.7 ms | 188.8 → 182.3 ms |
+| `rich_state` (3 questions) | ~265 | | 1,048 → 1,007 ms |
+| `many_options` | 1,026 | 355 → 33 ms | 1,259 → 999 ms |
+| `long_state` | 3,035 | 3,064 → 308 ms | 5,053 → 2,776 ms |
+
+llama.cpp reads the 3,035-token state in 2.97 s (stock, `-ub 3072`). Through the
+sidecar (`bench2.py`, n = 10, interleaved with stock llama.cpp), the cold first answer
+stays at 1.59 s (llama.cpp 3.11 s). The warm card request goes from 192 to 186 ms
+(llama.cpp 162 ms), and the 3-question request from 613 to 602 ms (llama.cpp 451 ms).
+The 21 requests
+keep their token counts, choices and statuses; probabilities move by at most 4.9e-4,
+and the worst difference against matched llama.cpp goes from 3.35e-3 to 3.85e-3 (the
+same rich-state near-tie).
 
 ## Not done
 

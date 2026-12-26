@@ -286,7 +286,9 @@ Rules that follow from measured regressions:
   YaRN RoPE and the query temperature in the batched prefill, then `Model::embed`
   (final norm, mean pool, L2 norm). Every hook is a no-op for causal models, and the
   bidirectional kernels are separate modules (`encoder.cu`,
-  `attention_tiled_bidir.cu`), so causal models never load them. Keep the causal
+  `attention_tiled_bidir.cu`, and `attention_mma_bidir.cu`, the tensor-core kernel
+  used with f16 weights: [design/bidir-mma-attention.md](design/bidir-mma-attention.md)),
+  so causal models never load them. Keep the causal
   attention cubins byte-identical when touching the shared kernel bodies: the
   bidirectional path is a `CAUSAL` template flag, not a runtime branch. Design:
   [design/embeddings.md](design/embeddings.md).

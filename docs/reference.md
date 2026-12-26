@@ -469,7 +469,7 @@ prompt in one IPC request and turns the logits into answers. The engine request:
   | | warm | process start to first answer |
   |---|---|---|
   | lev `Q8_0`, support-ticket example (283 evaluated tokens) | 330 ms (llama-server: 300 ms) | 1.7 s (llama-server: 3.5 s) |
-  | Nemotron-3.5-Decision-8B `Q4_K_M`, the GGUF card's example | 189 ms (llama-server: 160 ms) | 1.60 s (llama-server: 3.11 s) |
+  | Nemotron-3.5-Decision-8B `Q4_K_M`, the GGUF card's example | 186 ms (llama-server: 162 ms) | 1.60 s (llama-server: 3.11 s) |
 
 Prompts, tokens and probabilities match llama.cpp on lev, Nemotron-3.5-Decision-8B and
 two small test models. Design and results:

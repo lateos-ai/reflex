@@ -445,3 +445,208 @@ fn encoder_decision_read_matches_full_read_last_row() {
         }
     }
 }
+
+fn bidir_shape(rows: usize, start_pos: usize, nq: usize, nkv: usize, d: usize) -> OnlineAttnShape {
+    OnlineAttnShape {
+        rows,
+        start_pos,
+        num_q_heads: nq,
+        group_size: nq / nkv,
+        qk_dim: d,
+        v_dim: d,
+        k_pos_stride: nkv * d,
+        k_head_stride: d,
+        v_pos_stride: nkv * d,
+        v_head_stride: d,
+        scale: 1.0 / (d as f32).sqrt(),
+        window: 0,
+    }
+}
+
+/// `x` rounded to f16 and back, saturating like the kernel's conversion.
+fn round_f16(x: &[f32]) -> Vec<f32> {
+    x.iter()
+        .map(|&v| half::f16::from_f32(v.clamp(-65504.0, 65504.0)).to_f32())
+        .collect()
+}
+
+/// The tensor-core kernel (`attention_mma_bidir.cu`) against a host f64
+/// reference: on the f16-rounded inputs (only P's rounding and the summation
+/// order differ) and on the raw f32 inputs. Head dims 64 and 128, GQA groups
+/// 1-8 (3 leaves a padded query slot per block), row counts across the 16-row
+/// and 32-position tile edges, and a cached prefix.
+#[test]
+#[ignore]
+fn encoder_mma_attention_matches_host_reference() {
+    let model = fixture(WeightsDtype::F32);
+    let enc = model.encoder.as_ref().expect("fixture is an encoder");
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0x3a3a);
+    // (rows, start_pos, num_q_heads, num_kv_heads, head_dim)
+    let cases = [
+        (2, 0, 4, 2, 64),
+        (17, 0, 4, 2, 64),
+        (65, 0, 8, 1, 64),
+        (139, 0, 4, 4, 64),
+        (2, 0, 32, 8, 128),
+        (17, 0, 32, 8, 128),
+        (63, 0, 24, 8, 128),
+        (64, 0, 32, 8, 128),
+        (65, 0, 24, 8, 128),
+        (139, 0, 32, 8, 128),
+        (100, 29, 16, 2, 128),
+        (1000, 0, 8, 2, 128),
+    ];
+    let mut worst = (0.0f64, 0.0f64);
+    for &(rows, start_pos, nq, nkv, d) in &cases {
+        let kv_len = start_pos + rows;
+        let mut gen = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.gen_range(-2.0..2.0)).collect() };
+        let q = gen(rows * nq * d);
+        let k = gen(kv_len * nkv * d);
+        let v = gen(kv_len * nkv * d);
+        let exact = host_bidir_attention(&q, &k, &v, rows, kv_len, nq, nkv, d);
+        let rounded = host_bidir_attention(
+            &round_f16(&q),
+            &round_f16(&k),
+            &round_f16(&v),
+            rows,
+            kv_len,
+            nq,
+            nkv,
+            d,
+        );
+        let (qd, kd, vd) = (upload(&model, &q), upload(&model, &k), upload(&model, &v));
+        let shape = bidir_shape(rows, start_pos, nq, nkv, d);
+        let out = model
+            .attention_mma_bidir(
+                enc,
+                &qd,
+                &KvView::F32(kd.slice(..)),
+                &KvView::F32(vd.slice(..)),
+                &shape,
+            )
+            .expect("attention_mma_bidir");
+        let got = download(&model, &out);
+        let (e16, e32) = (rel_l2_err(&got, &rounded), rel_l2_err(&got, &exact));
+        eprintln!(
+            "rows={rows} start={start_pos} heads={nq}/{nkv} d={d}:              rel L2 vs f16 inputs {e16:.2e}, vs f32 inputs {e32:.2e}"
+        );
+        worst = (worst.0.max(e16), worst.1.max(e32));
+        assert!(e16 < 1e-3, "rows={rows} d={d}: vs f16 inputs {e16}");
+        assert!(e32 < 3e-3, "rows={rows} d={d}: vs f32 inputs {e32}");
+    }
+    eprintln!(
+        "worst: vs f16 inputs {:.2e}, vs f32 inputs {:.2e}",
+        worst.0, worst.1
+    );
+}
+
+/// Which kernel an encoder prefill takes: with f16 weights the tensor-core
+/// module loads on the first prefill of 64+ tokens (and not before); with f32
+/// weights or `REFLEX_ATTN_MMA` off it never loads. Then whole fixture
+/// embeddings with f16 weights, tensor-core against the f32 tiled kernel.
+#[test]
+#[ignore]
+fn encoder_mma_attention_matches_tiled_end_to_end() {
+    let refs = read_refs(FIXTURE_REF);
+    let long: Vec<&RefLine> = refs.iter().filter(|r| r.ids.len() >= 64).collect();
+    assert!(!long.is_empty(), "fixture refs have inputs of 64+ tokens");
+    let short = refs
+        .iter()
+        .find(|r| r.ids.len() < 64)
+        .expect("a short input");
+
+    let model = fixture(WeightsDtype::F32);
+    model.embed(&long[0].text).expect("embed");
+    assert!(
+        !model.encoder.as_ref().unwrap().mma.loaded(),
+        "f32 weights must not use the tensor-core kernel"
+    );
+
+    let model = fixture(WeightsDtype::F16);
+    let mma = &model.encoder.as_ref().unwrap().mma;
+    model.embed(&short.text).expect("embed");
+    assert!(!mma.loaded(), "a short prompt must not load the module");
+    let mut worst = 1.0f64;
+    for r in &long {
+        mma.set_enabled(true);
+        let a = model.embed(&r.text).expect("embed mma");
+        assert!(mma.loaded());
+        mma.set_enabled(false);
+        let b = model.embed(&r.text).expect("embed tiled");
+        let c = cosine(&a.vector, &b.vector);
+        let h = cosine(&a.vector, &r.embedding);
+        eprintln!(
+            "{} tokens: mma vs tiled cosine {c:.8}, mma vs HF {h:.7}",
+            r.ids.len()
+        );
+        worst = worst.min(c);
+        assert!(
+            c >= 0.99999,
+            "{} tokens: mma vs tiled cosine {c}",
+            r.ids.len()
+        );
+        assert!(h >= 0.999, "{} tokens: mma vs HF cosine {h}", r.ids.len());
+    }
+    eprintln!("worst mma vs tiled cosine {worst:.8}");
+}
+
+/// Kernel times of the online, f32 tiled and tensor-core bidirectional kernels
+/// (us per call, fresh prefill), for the dispatch rule. Prints only.
+#[test]
+#[ignore]
+fn attention_mma_crossover_timings() {
+    let model = fixture(WeightsDtype::F32);
+    let enc = model.encoder.as_ref().unwrap();
+    let dev = &model.device;
+    for (nq, nkv, d) in [(32, 8, 128), (24, 8, 128)] {
+        for rows in [8, 16, 32, 64, 139, 256, 512, 1026, 2048, 3035] {
+            let q = dev.alloc_zeros::<f32>(rows * nq * d).unwrap();
+            let k = dev.alloc_zeros::<f32>(rows * nkv * d).unwrap();
+            let v = dev.alloc_zeros::<f32>(rows * nkv * d).unwrap();
+            let (kv, vv) = (KvView::F32(k.slice(..)), KvView::F32(v.slice(..)));
+            let shape = bidir_shape(rows, 0, nq, nkv, d);
+            let time = |f: &dyn Fn()| {
+                f();
+                dev.synchronize().unwrap();
+                let iters = if rows >= 1024 { 5 } else { 20 };
+                let t = std::time::Instant::now();
+                for _ in 0..iters {
+                    f();
+                }
+                dev.synchronize().unwrap();
+                t.elapsed().as_secs_f64() * 1e6 / iters as f64
+            };
+            let tiled_k = enc.tiled_kernel(dev, d).unwrap().unwrap();
+            let tiled = time(&|| {
+                launch_attention_tiled(dev, tiled_k, &q, &kv, &vv, &shape).unwrap();
+            });
+            let online = if rows <= 1026 {
+                model.attn_tiled.set_enabled(false);
+                let t = time(&|| {
+                    model
+                        .attention_prefill_bidir(
+                            enc,
+                            &q,
+                            &kv,
+                            &vv,
+                            bidir_shape(rows, 0, nq, nkv, d),
+                        )
+                        .unwrap();
+                });
+                model.attn_tiled.set_enabled(true);
+                format!("{t:.0}")
+            } else {
+                "-".into()
+            };
+            let mut line =
+                format!("{nq}q/{nkv}kv d{d} rows {rows}: online {online} us, tiled {tiled:.0} us");
+            let mma = time(&|| {
+                model
+                    .attention_mma_bidir(enc, &q, &kv, &vv, &shape)
+                    .unwrap();
+            });
+            line.push_str(&format!(", mma {mma:.0} us"));
+            eprintln!("{line}");
+        }
+    }
+}

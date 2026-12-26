@@ -25,7 +25,7 @@ GGUF. llama.cpp also ships precompiled kernels, so it is the fair comparison:
 | lev `Q8_0` (decision model), first `/v1/systemone` answer | **1.71 s** | 3.51 s | 2.05x |
 
 This is the one axis Reflex competes on. Once warm, llama.cpp is as fast or faster:
-160 ms vs 189 ms per Nemotron request, and 300 ms vs 330 ms on lev. Reflex does not
+162 ms vs 186 ms per Nemotron request, and 300 ms vs 330 ms on lev. Reflex does not
 chase steady-state throughput. Methodology for each row is in [How it compares](#how-it-compares).
 
 > **Architectural boundary.** Reflex is a local execution engine for single-tenant
@@ -158,7 +158,7 @@ sidecar with its engine against `llama-server`, polling every 10 ms.
 | vLLM | Reflex **48–150x faster** (0.83 s vs. 39.8–127.3 s) | 2026-09-29, T4, `f32` | CUDA-graph capture and `torch.compile` at startup; ran from safetensors; not re-measured on QR |
 | vLLM on Runpod serverless | Reflex **~3.4x faster** (42–44 s vs. ~150 s) | 2026-09-26, RTX A4500, `f32` | Mostly platform provisioning; vLLM also downloaded `bf16` weights |
 | llama.cpp server on Runpod serverless | Engine load **~1.9x faster** (0.49 s vs. 0.95 s, n=5 each); end-to-end inconclusive | 2026-10-01/02, L4, `f32` | Platform overhead (24–73 s even for Reflex) swamps the difference; [details](docs/runpod-llamacpp-comparison.md#results) |
-| llama.cpp `llama-server`, Nemotron-3.5-Decision-8B `Q4_K_M` | Reflex **1.9x faster** to the first `/v1/systemone` answer (1.60 s vs. 3.11 s median, n=10 each) | 2026-12-26, T4, QR | Sidecar plus engine vs. llama-server, page cache warm; warm requests 189 ms vs. 160 ms (llama.cpp faster, on 8-bit activations); [details](docs/design/nemotron-decision.md#against-llamacpp) |
+| llama.cpp `llama-server`, Nemotron-3.5-Decision-8B `Q4_K_M` | Reflex **1.9x faster** to the first `/v1/systemone` answer (1.60 s vs. 3.11 s median, n=10 each) | 2026-12-26, T4, QR | Sidecar plus engine vs. llama-server, page cache warm; warm requests 186 ms vs. 162 ms (llama.cpp faster, on 8-bit activations), but a 3,035-token state 2.78 s vs. 2.97 s (llama-server with `-ub 3072`); [details](docs/design/nemotron-decision.md#against-llamacpp) |
 | llama.cpp `llama-server`, lev `Q8_0` | Reflex **2.05x faster** to the first `/v1/systemone` answer (1.71 s vs. 3.51 s, n=5 each) | 2026-10-24, T4, `f16` | Same setup; warm 330 ms vs. 300 ms; [details](docs/design/decision-models.md#results) |
 | TypeSafe Jev (managed API) | Reflex **1.1–2.0x slower** (0.63 s vs. 0.31–0.57 s) | 2026-10-01, T4, `f32`, `system1` | Jev is always warm; Reflex starts a process each time |
 
