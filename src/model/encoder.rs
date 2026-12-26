@@ -28,6 +28,8 @@ pub(super) struct EncoderModel {
     /// `kernels_cuda/attention_tiled_bidir.cu`, `[d64, d128]`, loaded on the first
     /// prefill long enough to use one (same rule as [`TiledAttnKernels`]).
     tiled: [std::sync::OnceLock<AotKernel>; 2],
+    /// The tensor-core kernels ([`Model::attention_mma_bidir`]).
+    pub(super) mma: MmaAttnKernels,
 }
 
 impl EncoderModel {
@@ -66,12 +68,13 @@ impl EncoderModel {
             temp_scale_k: next("attn_temp_scale_kernel")?,
             mean_pool_k: next("mean_pool_kernel")?,
             tiled: Default::default(),
+            mma: MmaAttnKernels::from_env()?,
         })
     }
 
     /// The bidirectional tiled kernel for `head_dim`, loading its module on first
     /// use; `None` for head dims without one.
-    fn tiled_kernel(
+    pub(super) fn tiled_kernel(
         &self,
         device: &Arc<CudaDevice>,
         head_dim: usize,
@@ -97,6 +100,125 @@ impl EncoderModel {
             .ok_or_else(|| crate::reflex_err!(Cuda, "missing kernel in module {module}"))?,
         };
         Ok(Some(self.tiled[i].get_or_init(|| kernel)))
+    }
+}
+
+/// Must match `MmaAttnParams` in `kernels_cuda/attention_mma_bidir.cu` field for
+/// field.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct MmaAttnParams {
+    rows: u32,
+    kv_len: u32,
+    num_q_heads: u32,
+    group_size: u32,
+    kv_stride: u32,
+    scale: f32,
+}
+
+// SAFETY: a plain-old-data #[repr(C)] struct, passed to the kernel by value.
+unsafe impl DeviceRepr for MmaAttnParams {}
+
+/// `attention_mma_bidir.cu`'s functions, in module order.
+const MMA_KERNELS: [&str; 3] = [
+    "attention_mma_bidir_d64_kernel",
+    "attention_mma_bidir_d128_kernel",
+    "attn_mma_kv_to_f16_kernel",
+];
+const MMA_CONVERT: usize = 2;
+/// Query vectors per block (4 warps of one m16 tile each).
+const MMA_QUERIES_PER_BLOCK: usize = 64;
+
+/// The tensor-core bidirectional attention kernels (`kernels_cuda/
+/// attention_mma_bidir.cu`), the module loaded on the first encoder prefill that
+/// uses them. They run when the model's weights are f16 and the GPU is sm_75+;
+/// `REFLEX_ATTN_MMA=0` turns them off (the f32 tiled kernel runs instead). See
+/// docs/design/bidir-mma-attention.md.
+pub(super) struct MmaAttnKernels {
+    enabled: Cell<bool>,
+    module: std::sync::OnceLock<Vec<AotKernel>>,
+    cc: std::sync::OnceLock<(i32, i32)>,
+}
+
+impl MmaAttnKernels {
+    fn from_env() -> Result<Self, ReflexError> {
+        let enabled = match std::env::var("REFLEX_ATTN_MMA").as_deref() {
+            Err(_) | Ok("") | Ok("1") | Ok("on") => true,
+            Ok("0") | Ok("off") => false,
+            Ok(other) => {
+                return Err(crate::reflex_err!(
+                    InvalidInput,
+                    "REFLEX_ATTN_MMA must be `1`/`on` (the default) or `0`/`off`, got {other:?}"
+                ))
+            }
+        };
+        Ok(Self {
+            enabled: Cell::new(enabled),
+            module: std::sync::OnceLock::new(),
+            cc: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// For tests that compare the kernels on one loaded model.
+    #[cfg(test)]
+    pub(super) fn set_enabled(&self, on: bool) {
+        self.enabled.set(on);
+    }
+
+    /// Whether the module has been loaded (tests).
+    #[cfg(test)]
+    pub(super) fn loaded(&self) -> bool {
+        self.module.get().is_some()
+    }
+
+    /// Whether these kernels can run `s` on this device: enabled, sm_75+, head
+    /// dim 64 or 128 and the contiguous `[pos, kv_head, d]` layout of an
+    /// encoder's cache. The caller also checks the weight type and
+    /// [`attn_tiled_fits`] (which covers the GQA group).
+    pub(super) fn usable(&self, device: &Arc<CudaDevice>, s: &OnlineAttnShape) -> bool {
+        let num_kv_heads = s.num_q_heads / s.group_size.max(1);
+        self.enabled.get()
+            && matches!(s.qk_dim, 64 | 128)
+            && s.v_dim == s.qk_dim
+            && s.k_head_stride == s.qk_dim
+            && s.v_head_stride == s.qk_dim
+            && s.k_pos_stride == num_kv_heads * s.qk_dim
+            && s.v_pos_stride == num_kv_heads * s.qk_dim
+            && self.compute_capability(device) >= (7, 5)
+    }
+
+    fn compute_capability(&self, device: &Arc<CudaDevice>) -> (i32, i32) {
+        *self.cc.get_or_init(|| {
+            device
+                .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+                .and_then(|major| {
+                    device
+                        .attribute(
+                            sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+                        )
+                        .map(|minor| (major, minor))
+                })
+                .unwrap_or((0, 0))
+        })
+    }
+
+    fn module(&self, device: &Arc<CudaDevice>) -> Result<&[AotKernel], ReflexError> {
+        if let Some(m) = self.module.get() {
+            return Ok(m);
+        }
+        let kernels = aot::load_kernel_module(
+            device,
+            include_bytes!(env!("REFLEX_KERNEL_ATTENTION_MMA_BIDIR")),
+            "attention_mma_bidir",
+            &MMA_KERNELS,
+        )?;
+        if kernels.len() != MMA_KERNELS.len() {
+            return Err(crate::reflex_err!(
+                Cuda,
+                "missing kernels in module attention_mma_bidir"
+            ));
+        }
+        Ok(self.module.get_or_init(|| kernels))
     }
 }
 
@@ -482,6 +604,9 @@ impl Model {
             && self.attn_tiled.enabled()
             && attn_tiled_fits(&shape)
         {
+            if self.weights_dtype == WeightsDtype::F16 && enc.mma.usable(&self.device, &shape) {
+                return self.attention_mma_bidir(enc, q, k_cache, v_cache, &shape);
+            }
             if let Some(kernel) = enc.tiled_kernel(&self.device, shape.qk_dim)? {
                 return launch_attention_tiled(&self.device, kernel, q, k_cache, v_cache, &shape);
             }
@@ -508,6 +633,93 @@ impl Model {
                 .clone()
                 .launch(cfg, (q, k, v, *out.device_ptr(), shape.unsplit_params()))
                 .map_err(|e| crate::gpu_err!(e, "attn_bidir launch: {e}"))?;
+        }
+        Ok(out)
+    }
+}
+
+impl Model {
+    /// Bidirectional attention on tensor cores (`attention_mma_bidir.cu`): K and V
+    /// copied to f16 once, then Q/K/V/P in f16 with f32 accumulation and an f32
+    /// softmax. Same layout and output as [`Self::attention_prefill_bidir`]'s other
+    /// kernels; `s` must pass [`MmaAttnKernels::usable`] and [`attn_tiled_fits`].
+    pub(super) fn attention_mma_bidir(
+        &self,
+        enc: &EncoderModel,
+        q: &CudaSlice<f32>,
+        k_cache: &KvView,
+        v_cache: &KvView,
+        s: &OnlineAttnShape,
+    ) -> Result<CudaSlice<f32>, ReflexError> {
+        let d = s.qk_dim;
+        let g = s.group_size;
+        let index = match d {
+            64 => 0,
+            128 => 1,
+            _ => {
+                return Err(crate::reflex_err!(
+                    Other,
+                    "no tensor-core attention kernel for d {d}"
+                ))
+            }
+        };
+        let module = enc.mma.module(&self.device)?;
+        let (rows, nqh) = (s.rows, s.num_q_heads);
+        let nkv = nqh / g;
+        let kv_len = s.start_pos + rows;
+
+        // K and V of this layer to f16.
+        let n = kv_len * nkv * d;
+        let (k32, v32) = (k_cache.f32()?, v_cache.f32()?);
+        if k32.len() < n || v32.len() < n {
+            return Err(crate::reflex_err!(
+                Other,
+                "internal: K/V view shorter than {kv_len} positions"
+            ));
+        }
+        // SAFETY: f16 has no invalid bit patterns, and the conversion writes all
+        // `n` elements before the attention kernel reads them.
+        let alloc16 = || {
+            unsafe { self.device.alloc::<half::f16>(n) }
+                .map_err(|e| crate::gpu_err!(e, "attn_mma K/V f16 alloc: {e}"))
+        };
+        let (k16, v16) = (alloc16()?, alloc16()?);
+        let threads = 256u32;
+        let cfg = LaunchConfig {
+            grid_dim: (((n / 4) as u32).div_ceil(threads).clamp(1, 4096), 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            module[MMA_CONVERT]
+                .function
+                .clone()
+                .launch(cfg, (k32, v32, &k16, &v16, n as u64))
+                .map_err(|e| crate::gpu_err!(e, "attn_mma kv_to_f16 launch: {e}"))?;
+        }
+
+        let hpb = g.min(MMA_QUERIES_PER_BLOCK);
+        let rpb = MMA_QUERIES_PER_BLOCK / hpb;
+        let params = MmaAttnParams {
+            rows: rows as u32,
+            kv_len: kv_len as u32,
+            num_q_heads: nqh as u32,
+            group_size: g as u32,
+            kv_stride: (nkv * d) as u32,
+            scale: s.scale,
+        };
+        let cfg = LaunchConfig {
+            grid_dim: (rows.div_ceil(rpb) as u32, (nkv * (g / hpb)) as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let out = self.alloc_out(rows * nqh * d, "attn_mma")?;
+        unsafe {
+            module[index]
+                .function
+                .clone()
+                .launch(cfg, (q, &k16, &v16, *out.device_ptr(), params))
+                .map_err(|e| crate::gpu_err!(e, "attn_mma launch: {e}"))?;
         }
         Ok(out)
     }

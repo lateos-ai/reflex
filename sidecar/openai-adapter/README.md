@@ -414,8 +414,10 @@ is shared between questions.
 
 Warm, llama-server is as fast or faster:
 - lev: 330 ms against 300 ms;
-- Nemotron: 189 ms against 160 ms per one-question request, and 606 ms against 447 ms
-  for three questions (llama-server runs its matmuls on 8-bit activations).
+- Nemotron: 186 ms against 162 ms per one-question request, and 602 ms against 451 ms
+  for three questions (llama-server runs its matmuls on 8-bit activations). On a
+  3,035-token state Reflex is faster: 2.78 s against 2.97 s (llama-server needs
+  `-ub 3072` to read it at all).
 
 See [docs/design/decision-models.md](../../docs/design/decision-models.md#results) and
 [docs/design/nemotron-decision.md](../../docs/design/nemotron-decision.md#against-llamacpp).

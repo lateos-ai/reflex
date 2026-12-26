@@ -5,6 +5,18 @@ What has been built, in order. Measurements live in
 
 ## Unreleased
 
+- **Bidirectional prefill attention on tensor cores.** Embedding and decision models
+  (`attention.causal = false`) with f16 weights (the default) on sm_75+ run prefills
+  of 64+ rows through `attention_mma_bidir.cu`. K/V are copied to f16 once per layer,
+  then Q/K/V/P go through `mma.sync` in f16, with f32 accumulation and an f32 online
+  softmax. On a T4, Nemotron-3.5-Decision-8B's 3,035-token read takes 2.78 s instead
+  of 5.05 s warm (llama.cpp: 2.97 s): attention went from 3.06 s to 0.31 s. A
+  1,026-token read takes 1.00 s instead of 1.26 s, and the card request 182 ms instead
+  of 189 ms. The 21-request comparison set keeps its token counts, choices and
+  statuses; probabilities move by at most 4.9e-4. `--weights f32` keeps the f32 tiled
+  kernel, and `REFLEX_ATTN_MMA=0` turns the new one off. The module loads lazily, on
+  the first long encoder prefill, and every existing cubin is byte-identical. Design
+  and numbers: [docs/design/bidir-mma-attention.md](docs/design/bidir-mma-attention.md).
 - **Faster warm Nemotron-3.5-Decision reads.** On a T4, a warm one-question
   `/v1/systemone` request takes 189 ms instead of 227 ms (llama.cpp: 160 ms), and a
   three-question one 606 ms instead of 703 ms (llama.cpp: 447 ms). The first answer from

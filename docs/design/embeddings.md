@@ -61,6 +61,14 @@ temperature and pooling kernels) and `attention_tiled_bidir.cu` (head dims 64 an
 Causal models never load them, and the causal cubins are byte-identical to before (see
 Results). The f16 K/V cache and `REFLEX_ATTN_KERNEL=legacy` are refused for encoders.
 
+With f16 weights (the default) on sm_75+, prefills of 64+ rows run a tensor-core kernel
+instead of the f32 tiled one: `attention_mma_bidir.cu`, with Q/K/V/P in f16 and f32
+accumulation, 13x faster than the tiled kernel at 3,035 rows on a T4.
+`REFLEX_ATTN_MMA=0` turns it off. Against the tiled kernel, the fixture's embeddings
+move by at most 2.4e-7 in cosine, and Nemotron-3.5-Embed BF16 still agrees with HF to
+0.9999998. See
+[bidir-mma-attention.md](bidir-mma-attention.md).
+
 **YaRN parameters.** These follow llama.cpp's `llama-context.cpp` setup and ggml's
 `ggml_rope_yarn_corr_dims`, which agree with HF `transformers`'
 `_compute_yarn_parameters`:
