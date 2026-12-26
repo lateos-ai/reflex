@@ -76,6 +76,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::ScopedJoinHandle;
 
+mod attention_mma_causal;
 mod config;
 mod decode_step;
 mod dense;
@@ -92,6 +93,7 @@ mod prefill_profile;
 mod prefix;
 pub mod preflight;
 
+use self::attention_mma_causal::*;
 use self::config::*;
 pub use self::config::{parse_model_config, LayerConfig, MoeMetaConfig, RopeType};
 use self::decode_step::*;
@@ -114,6 +116,8 @@ use crate::error::ReflexError;
 
 #[cfg(test)]
 mod attention_decode_tests;
+#[cfg(test)]
+mod attention_mma_causal_tests;
 #[cfg(test)]
 mod attention_online_tests;
 #[cfg(test)]
@@ -298,6 +302,8 @@ pub struct Model {
     attn_impl: AttnImpl,
     /// Tiled batched-prefill attention, loaded lazily; see [`TiledAttnKernels`].
     attn_tiled: TiledAttnKernels,
+    /// Causal tensor-core prefill attention, loaded lazily; see [`CausalMmaKernels`].
+    attn_mma: CausalMmaKernels,
     /// GQA decode attention, loaded lazily; see [`DecodeAttnKernels`].
     attn_decode: DecodeAttnKernels,
     /// Fused decode norms, loaded lazily; see [`DecodeOpKernels`].

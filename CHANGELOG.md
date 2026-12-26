@@ -5,6 +5,30 @@ What has been built, in order. Measurements live in
 
 ## Unreleased
 
+- **Causal prefill attention on tensor cores.** These prefills run through a new
+  tensor-core kernel (`attention_mma.cuh`, modules `attention_mma_d64.cu`/`_d128.cu`):
+  - dense, MoE and Kolibri-1 models;
+  - f16 weights (the default), head dims 64 and 128, on sm_75+;
+  - 64+ rows, or 2+ rows after 64+ cached positions.
+
+  The numerics are those of the bidirectional kernel: Q/K/V/P in f16, `mma.sync` with
+  f32 accumulation and an f32 online softmax. An f32 KV cache is copied to f16 per
+  layer, and an f16 one is read directly. Causal masking skips the tiles above the
+  diagonal, and sliding windows are supported. On a T4:
+  - Qwen3-0.6B's prefill takes 192 ms instead of 388 ms at 2K tokens, and 0.98 s
+    instead of 3.93 s at 8K;
+  - TinyLlama's takes 1.30 s instead of 4.04 s at 8K;
+  - Mistral 7B's takes 1.69 s instead of 2.13 s at 2K, and 7.0 s instead of 13.6 s at
+    8K;
+  - an agent-relay hop resumed from a ~1,600-token pinned prefix reaches its first
+    token in 20.1 ms instead of 38.7 ms (15.3 ms with `REFLEX_KV_CACHE=f16`).
+
+  Greedy 32-token output is identical to the previous build on six models and 18
+  prompts. Cold start and short prompts are unchanged: the modules load lazily, on
+  the first long or resumed prefill. `--weights f32` keeps the f32 tiled kernel, and
+  `REFLEX_ATTN_MMA=0` turns the new one off, as for encoders. Every existing cubin is
+  byte-identical. Design and numbers:
+  [docs/design/causal-mma-attention.md](docs/design/causal-mma-attention.md).
 - **Bidirectional prefill attention on tensor cores.** Embedding and decision models
   (`attention.causal = false`) with f16 weights (the default) on sm_75+ run prefills
   of 64+ rows through `attention_mma_bidir.cu`. K/V are copied to f16 once per layer,

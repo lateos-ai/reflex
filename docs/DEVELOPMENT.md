@@ -288,9 +288,11 @@ Rules that follow from measured regressions:
   bidirectional kernels are separate modules (`encoder.cu`,
   `attention_tiled_bidir.cu`, and `attention_mma_bidir.cu`, the tensor-core kernel
   used with f16 weights: [design/bidir-mma-attention.md](design/bidir-mma-attention.md)),
-  so causal models never load them. Keep the causal
-  attention cubins byte-identical when touching the shared kernel bodies: the
-  bidirectional path is a `CAUSAL` template flag, not a runtime branch. Design:
+  so causal models never load them. Causal prefills with f16 weights have their own
+  tensor-core kernel in separate modules (`attention_mma.cuh`, `attention_mma_d64.cu`,
+  `attention_mma_d128.cu`: [design/causal-mma-attention.md](design/causal-mma-attention.md)).
+  Keep the causal attention cubins byte-identical when touching the shared kernel
+  bodies: the bidirectional path is a `CAUSAL` template flag, not a runtime branch. Design:
   [design/embeddings.md](design/embeddings.md).
 - **Host-only preflight runs before CUDA.** `src/model/preflight.rs` (entry point
   `reflex_engine::preflight::inspect`/`inspect_path`) parses the header and reuses the

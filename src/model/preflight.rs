@@ -212,7 +212,10 @@ fn attention_path(kind: &str, head_dim: usize) -> String {
         "gemma4" => "tiled prefill (d256/d512) + online decode".to_string(),
         "granitehybrid" => "online decode (architecture-specific)".to_string(),
         _ => match head_dim {
-            64 | 128 | 256 => format!(
+            64 | 128 => format!(
+                "tensor-core prefill with f16 weights on sm_75+, else tiled prefill (d{head_dim}) + fused decode (online fallback below 64 rows)"
+            ),
+            256 => format!(
                 "tiled prefill (d{head_dim}) + fused decode (online fallback below 64 rows)"
             ),
             0 => "online (head dim not read host-side)".to_string(),
@@ -280,6 +283,8 @@ mod tests {
     #[test]
     fn head_dim_drives_the_attention_note() {
         assert!(attention_path("dense", 128).contains("tiled prefill"));
+        assert!(attention_path("dense", 64).contains("tensor-core prefill"));
+        assert!(!attention_path("dense", 256).contains("tensor-core"));
         assert!(attention_path("dense", 96).contains("online fallback"));
         assert_eq!(attention_path("mla", 0), "mla_attention (compressed KV)");
     }

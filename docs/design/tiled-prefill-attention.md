@@ -257,3 +257,16 @@ llama.cpp's f16 tensor-core flash attention reaches 12 ms. The tiled kernel's f3
 runs at about 1.3-1.4 TFLOPS whether or not anything is cached, so closing the rest of
 that gap would take an f16 tensor-core kernel. Splitting the cached keys across
 blocks would help prompts too short to fill the GPU.
+
+## Tensor cores (2026-12-26)
+
+With f16 weights (the default) on sm_75+, dense, MoE and Kolibri-1 prefills at d64 and
+d128 now run a tensor-core kernel (`attention_mma.cuh`) wherever the tiled kernel did,
+and on resumed prefills from 2 rows. The tiled kernel stays for `--weights f32`, d256,
+`REFLEX_ATTN_MMA=0`, and GPUs below sm_75. `REFLEX_ATTN_TILED=0` still forces the
+online kernel. On the T4:
+- Qwen3-0.6B's 8K prefill takes 0.98 s instead of 3.93 s, and its 2K prefill 192 ms
+  instead of 388 ms.
+- The resumed relay hop's first token takes 20.1 ms instead of 38.7 ms.
+
+Design, numerics and results: [causal-mma-attention.md](causal-mma-attention.md).

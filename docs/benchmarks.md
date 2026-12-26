@@ -686,10 +686,14 @@ for comparison. Measured on a T4 (Qwen3-0.6B-Q4_K_M, 65 generated tokens, same b
 | ~16.5K tokens | over the legacy limit | prefill 190 s (online only) |
 
 Greedy tokens are identical between the two on every tested model (dense, hybrid, MLA and
-both MoE fixtures) and first-token logits agree to within 2.2e-5. Prefill is still
-quadratic in prompt length and runs in plain `f32` without tensor-core tiling, so very
-long prompts remain slow; cold start, not long-context throughput, is what this engine
-optimizes.
+both MoE fixtures) and first-token logits agree to within 2.2e-5. Long prefills have
+since moved to tiled kernels ([design/tiled-prefill-attention.md](design/tiled-prefill-attention.md)).
+With f16 weights at head dims 64 and 128 they now run on tensor cores. On the T4,
+Qwen3-0.6B's ~8K-token prefill takes 0.98 s (it was 3.93 s on the f32 tiled kernel), and
+TinyLlama's takes 1.30 s (it was 4.04 s); see
+[design/causal-mma-attention.md](design/causal-mma-attention.md). Prefill is still
+quadratic in prompt length, and cold start, not long-context throughput, is what this
+engine optimizes.
 
 ## Container images
 
