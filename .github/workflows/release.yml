@@ -4,9 +4,13 @@
 #
 #   portable            forward-compatible PTX, JIT'd by the driver (smallest,
 #                       slowest first load)
-#   sm75/sm86/sm89/sm90 one native cubin each, zero driver JIT, single arch
-#   fatbin              native cubins for sm_75+sm_86+sm_89+sm_90 plus PTX
-#                       fallback for newer GPUs (the mixed-pool default)
+#   sm75/sm80/sm86/     one native cubin each, zero driver JIT, single arch
+#   sm89/sm90
+#   fatbin              native cubins for sm_75+sm_80+sm_86+sm_89+sm_90 plus
+#                       compute_90 PTX for newer GPUs (the mixed-pool default,
+#                       same list as the Dockerfile). PTX only JITs forward and
+#                       an sm_86 cubin doesn't run on sm_80, so each older arch
+#                       needs its own cubin: without sm_80 an A100 gets nothing.
 #
 # `reflex doctor` reports which image the detected GPU gets, so a user can pick
 # the right artifact rather than guessing.
@@ -34,6 +38,9 @@ jobs:
           - mode: sm75
             arch: "sm_75"
             archs: ""
+          - mode: sm80
+            arch: "sm_80"
+            archs: ""
           - mode: sm86
             arch: "sm_86"
             archs: ""
@@ -45,7 +52,7 @@ jobs:
             archs: ""
           - mode: fatbin
             arch: ""
-            archs: "sm_75,sm_86,sm_89,sm_90"
+            archs: "sm_75,sm_80,sm_86,sm_89,sm_90"
     env:
       REFLEX_CUDA_ARCH: ${{ matrix.arch }}
       REFLEX_CUDA_ARCHS: ${{ matrix.archs }}
@@ -81,6 +88,9 @@ jobs:
 
   publish:
     needs: build
+    # Only a tag push publishes. A manual run (workflow_dispatch) on a branch
+    # builds and uploads the artifacts without creating a release.
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4

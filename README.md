@@ -289,7 +289,7 @@ The reasoning, and what the engine may grow instead:
 - [bindings/python](bindings/python/README.md): zero-dependency ctypes bindings for the C
   FFI (generate, System1, embed, KV snapshots)
 - [.github/workflows/release.yml](.github/workflows/release.yml): tagged releases build
-  portable PTX, per-arch cubins (sm_75/86/89/90) and a mixed-pool fatbin, each with the
+  portable PTX, per-arch cubins (sm_75/80/86/89/90) and a mixed-pool fatbin, each with the
   Python bindings and C header
 - [docs/gpu-ci.md](docs/gpu-ci.md): the nightly GPU workflow
 - [CHANGELOG.md](CHANGELOG.md): what has been built, in order

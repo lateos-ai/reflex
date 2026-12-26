@@ -5,6 +5,16 @@ What has been built, in order. Measurements live in
 
 ## Unreleased
 
+- **Release builds now include sm_80 (A100).** The release workflow adds an `sm80`
+  single-arch tarball, and its fatbin list is now `sm_75,sm_80,sm_86,sm_89,sm_90`,
+  the same as the Dockerfile default. Before this change, the release fatbin carried
+  sm_75/86/89/90 cubins plus `compute_90` PTX. PTX only JITs forward, and an sm_86
+  cubin doesn't run on sm_80, so an A100 had no image it could load. Docker and Hub
+  images already built for sm_80 and are unchanged. Checked by listing each module's
+  images with `cuobjdump`, not on an A100: all 37 modules now carry sm_75/80/86/89/90
+  cubins plus sm_90 PTX. The fatbin `reflex` binary grows from 18.0 to 21.0 MB, and
+  its tarball from 11.6 to 13.2 MB.
+
 - **Causal prefill attention on tensor cores.** These prefills run through a new
   tensor-core kernel (`attention_mma.cuh`, modules `attention_mma_d64.cu`/`_d128.cu`):
   - dense, MoE and Kolibri-1 models;
