@@ -332,9 +332,48 @@ attention.
   skipped. The failure is `kolibri1_quant_resident_generate_matches_dequantized`, which
   fails on master too.
 
-**Not measured.** The sm_80+ path (one `m16n8k16` instead of two `m16n8k8`) is
-compiled and register-checked (164-168 registers, no spills) but was not run: no
-Ampere GPU was used for this work.
+**Not measured on the T4.** The sm_80+ path (one `m16n8k16` instead of two `m16n8k8`)
+can't run on sm_75; it was measured on an A10G afterwards (next section).
+
+## Results on Ampere (A10G, 2026-12-26)
+
+The first run of the sm_80+ code path, on the same box and day as the causal kernel's
+A10G run ([causal-mma-attention.md](causal-mma-attention.md)). NVIDIA A10G (AWS
+g5.xlarge, sm_86, driver 595.91, CUDA 13.2), `REFLEX_CUDA_ARCH=sm_86` cubin, default f16
+weights.
+
+**Correctness: the k16 path is right.**
+- **Host reference** (`encoder_mma_attention_matches_host_reference`): worst relative
+  L2 1.62e-4 against f64 on the f16-rounded inputs and 4.25e-4 on the raw f32 inputs
+  (T4: 1.6e-4 and 4.3e-4).
+- **Fixture end to end** (`encoder_mma_attention_matches_tiled_end_to_end`): cosine
+  0.99999976 worst against the f32 tiled kernel, 0.9999994 against HF.
+- **Nemotron-Embed against HF** (`nemotron_embed_real_model_matches_hf_reference`, 27
+  inputs up to 17,364 tokens, f16 weights): BF16 0.9999998, Q8_0 0.99986, Q4_K_M
+  0.97537, the same as on the T4.
+- **Nemotron-Decision-8B Q4_K_M**: `nemotron_decision_real_model_routes_smoke_cases`
+  and `..._parts_and_input_text` pass.
+- With `REFLEX_CUDA_ARCH=sm_86`, all 35 cubins of the build before the causal kernel
+  are byte-identical in the build with it, `attention_mma_bidir` included.
+- `nvcc --resource-usage`, sm_80/86/89/90: no spills. d128 uses 164-168 registers and
+  d64 96.
+
+**Kernel times** (`attention_mma_crossover_timings`, µs per call, fresh prefill):
+
+| rows | 32 q / 8 kv: online | tiled (f32) | tensor cores | 24 q / 8 kv: tiled | tensor cores |
+|---:|---:|---:|---:|---:|---:|
+| 8 | 9 | 29 | 10 | 29 | 10 |
+| 32 | 46 | 31 | 11 | 31 | 11 |
+| 64 | 121 | 33 | 14 | 33 | 13 |
+| 139 | 604 | 85 | 23 | 84 | 20 |
+| 512 | 7,581 | 695 | 139 | 553 | 107 |
+| 1,026 | 29,626 | 2,664 | 571 | 2,018 | 476 |
+| 2,048 | | 8,775 | 1,417 | 6,760 | 1,153 |
+| 3,035 | | 18,688 | 2,961 | 14,775 | 2,248 |
+
+Tensor cores are 3.7-6.6x faster than the tiled kernel from 139 rows up (T4: 5.4-13.3x;
+the A10G's f32 tiled kernel is itself 2.5-3.4x faster than the T4's). Whole decision
+reads weren't re-measured on the A10G.
 
 ## Not in scope
 
