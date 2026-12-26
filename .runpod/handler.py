@@ -7,8 +7,11 @@ existing POST /v1/chat/completions over loopback -- or, for a job whose input
 has "labels", to POST /v1/classify (one engine pass scoring each label; the
 one response is yielded once, like a non-streaming chat job), or, for a job
 whose input has "input" and no "messages", to POST /v1/embeddings (an embedding
-model such as Nemotron-3.5-Embed; yielded once the same way). See
-../.runpod/README.md and ../serverless/runpod/README.md for why two deployment
+model such as Nemotron-3.5-Embed; yielded once the same way), or, for a job
+whose input has "questions", to POST /v1/systemone (a decision model such as
+Nemotron-3.5-Decision-8B; yielded once the same way). A "questions" job that
+also carries "labels", "messages", "input" or "rag" is refused rather than
+routed to one of them. See ../.runpod/README.md and ../serverless/runpod/README.md for why two deployment
 paths exist.
 
 Model choice: the image bakes Qwen3-0.6B Q8_0 (BAKED_MODEL, at GGUF_PATH).
@@ -71,7 +74,10 @@ VOLUME_DIR = "/runpod-volume"
 DOWNLOAD_ATTEMPTS = 5
 DOWNLOAD_CHUNK = 8 << 20
 
-DEFAULT_EMBED_MODEL = "maternion/Nemotron-3.5-Embed-1B-GGUF/Nemotron-3.5-Embed-1B-Q8_0.gguf"
+# Top-level keys of the other job types, refused next to "questions" (see _handle).
+DECISION_CONFLICTS = ("labels", "messages", "input", "rag")
+
+DEFAULT_EMBED_MODEL ="maternion/Nemotron-3.5-Embed-1B-GGUF/Nemotron-3.5-Embed-1B-Q8_0.gguf"
 
 _rag_cfg = None
 _rag_index = None
@@ -420,11 +426,25 @@ def _handle(event, outcome):
                 return
             yield compliance.report(_attestation)
             return
-        if not any(key in payload for key in ("messages", "labels", "input")):
-            # Not a chat, classify or embedding job: a report request to a worker
+        if not any(key in payload for key in ("messages", "labels", "input", "questions")):
+            # Not a chat, classify, embedding or decision job: a report request to a worker
             # with COMPLIANCE off. Anything else goes to the adapter as before.
             outcome["endpoint"], outcome["error_class"] = "report", "compliance_off"
             yield {"error": 'this worker has COMPLIANCE off: redeploy with COMPLIANCE set to "on" for reports'}
+            return
+    if "questions" in payload:
+        # A decision job. Combined with another job type's key it is ambiguous, so
+        # it is refused instead of guessing which one the caller meant (chat
+        # messages inside "state" are fine: only top-level keys count).
+        outcome["endpoint"] = "systemone"
+        clash = [key for key in DECISION_CONFLICTS if key in payload]
+        if clash:
+            outcome["error_class"] = "ambiguous_job"
+            yield {
+                "error": '"questions" (a /v1/systemone decision job) cannot be combined with '
+                + ", ".join(f'"{key}"' for key in clash)
+                + ": send them as separate jobs"
+            }
             return
     if "rag" in payload:
         if _rag_cfg is None:
@@ -437,7 +457,9 @@ def _handle(event, outcome):
             outcome["error_class"] = "rag"
             yield {"error": str(e)}
             return
-    if "labels" in payload:
+    if "questions" in payload:
+        path, stream = "/v1/systemone", False
+    elif "labels" in payload:
         path, stream = "/v1/classify", False
         outcome["endpoint"] = "classify"
     elif "input" in payload and "messages" not in payload:

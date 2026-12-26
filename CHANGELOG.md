@@ -5,6 +5,60 @@ What has been built, in order. Measurements live in
 
 ## Unreleased
 
+- **Runpod Hub: decision jobs on `/v1/systemone`.** A Hub job whose input has
+  `questions` (plus `state`) goes to the sidecar's `POST /v1/systemone`, non-streaming.
+  The sidecar's answer object is the job's output. A `4xx`/`5xx` fails the job with the
+  sidecar's error, the same way classify errors do; a non-decision model's `501`
+  `not_supported` is one of them. A `questions` job that also carries `labels`,
+  `messages`, `input` or `rag` is refused (`ambiguous_job`) rather than routed to one of
+  them. With `COMPLIANCE=on` the answer carries the same attestation block as the other
+  job types, with endpoint `systemone` and the sidecar's
+  `input_tokens`/`output_tokens` usage. The audit log records endpoint `systemone` and
+  the answers as the output.
+  - The Model dropdown gains **Nemotron-3.5-Decision-8B Q4_K_M** (5.8 GB download,
+    decision jobs only), with its sha256 and OpenMDW-1.1 license in `models.json`.
+  - There is a "Decision engine" preset, and the listing names the new job type.
+  - `tests.json` is unchanged: the validator runs the baked Qwen3-0.6B, where a decision
+    job gets the `501`. `test_hub_config.py` and `test_compliance.py` cover the route,
+    the refusals, the dropdown entry and the compliance block against a faked adapter.
+  - `.runpod/README.md` has a new "Decision jobs" section.
+  - Takes effect with the next `vX.Y.Z-runpod-hub` release.
+- **Nemotron-3.5-Decision-8B on `/v1/systemone`** (#75). A bidirectional `mistral3` GGUF
+  with `<arch>.decision.type` and no pooling type loads as a decision encoder. It
+  answers `choice`/`noul`/`score` questions from option-code label logits at a trailing
+  mask token, one full read per prompt, following llama.cpp PR #33620. It joins lev and
+  OpenJev on the sidecar's `/v1/systemone`.
+  - Label prompts can come as parts (template text, request text, token ids), so request
+    text can't form control tokens.
+  - The per-prompt label limit goes from 255 to 256.
+  - The sidecar follows llama.cpp's Nemotron request rules (null state, up to 256 score
+    levels, unknown fields rejected).
+  - On a T4, the first answer from a cold process takes 1.62 s against llama.cpp's 3.05
+    s. Warm, llama.cpp is faster (157 vs 221 ms).
+  - See [docs/design/nemotron-decision.md](docs/design/nemotron-decision.md).
+- **Gemma 1/2/3 rejected explicitly** (#74). `parse_model_config` refuses `gemma`,
+  `gemma2` and `gemma3` with `UnsupportedArchitecture`, and so does preflight before CUDA
+  starts. Before, a Gemma 3 GGUF could fall through to the generic dense path and give
+  wrong output instead of an error. Only `gemma4` is supported.
+- **KV snapshots, constrained output, attestations, preflight, Python bindings and a
+  release workflow** (#73):
+  - **KV prefix snapshots** the caller manages: `--save-state`/`--load-state`, checked
+    against model, architecture, dtype and token metadata, with C FFI and Python
+    wrappers.
+  - **Regex output**: `--regex` (a full-match regex subset) for `generate`/`system1`,
+    IPC `regex`, and candidate filtering. The sidecar maps `response_format` to JSON
+    Schema.
+  - **Opt-in Ed25519 attestations** and append-only audit logs for
+    `generate`/`system1` (`--features attestation`). The sidecar writes a signed record
+    per request with `REFLEX_ATTESTATION_KEY`/`REFLEX_AUDIT_LOG`.
+  - **GGUF preflight**, host-only, before CUDA starts, on the CLI, IPC and FFI.
+    `reflex doctor --model` reports the quant mix, an f16/f32 VRAM estimate, the
+    attention path and architecture notes.
+  - **Python ctypes bindings** with no dependencies.
+  - **A tagged release workflow** building portable PTX, sm_75/86/89/90 cubins and a
+    fatbin.
+  - Checked on the host only: the AOT kernels and the release workflow didn't run on a
+    GPU in that PR.
 - **Runpod Hub listing leads with classification and JSON Schema output.** `hub.json`'s
   title and description now open with what the worker is for (routing, guardrails,
   extraction) and its three job types, with the cold-start comparison and its caveats

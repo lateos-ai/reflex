@@ -1,5 +1,5 @@
 {
-  "_comment": "License and expected sha256 of each Hub MODEL dropdown entry, keyed by its value in hub.json. Checked on Hugging Face on 2026-10-25: license from the GGUF repo's and the base model's model-card metadata (they agree for every entry), sha256 and size from the Hub API's LFS record at `revision`. The worker downloads resolve/main, so if a repo replaces a file, COMPLIANCE=on fails on the hash until this entry is updated. Not legal advice: read each license yourself.",
+  "_comment": "License and expected sha256 of each Hub MODEL dropdown entry, keyed by its value in hub.json. Checked on Hugging Face on 2026-10-25 (Nemotron-3.5-Decision-8B on 2026-12-25): license from the GGUF repo's and the base model's model-card metadata (they agree for every entry), sha256 and size from the Hub API's LFS record at `revision`. The worker downloads resolve/main, so if a repo replaces a file, COMPLIANCE=on fails on the hash until this entry is updated. Not legal advice: read each license yourself.",
   "verified": "2026-10-25",
   "models": {
     "Qwen/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf": {
@@ -118,6 +118,15 @@
       "revision": "2629508ae2baf624c6450c6195535999919edf94",
       "size_bytes": 1220295616,
       "sha256": "604ea36c087b51abd3e76f537fd2f302d3f154d0665332d644a3c06fb1102938"
+    },
+    "netprojects/NVIDIA-Nemotron-3.5-Decision-8B-GGUF/NVIDIA-Nemotron-3.5-Decision-8B-Q4_K_M.gguf": {
+      "license": "openmdw-1.1",
+      "license_url": "https://openmdw.ai/license/1-1/",
+      "source": "https://huggingface.co/netprojects/NVIDIA-Nemotron-3.5-Decision-8B-GGUF",
+      "base_model": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16",
+      "revision": "b8c87a29d142965eaac044e149f1747dc8fd77b8",
+      "size_bytes": 5831733120,
+      "sha256": "6b3b654a98ecc3c5e42bd96fd3c61799f86e5f1407a36e4468e316488c21ebc0"
     }
   }
 }

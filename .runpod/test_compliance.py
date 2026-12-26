@@ -127,17 +127,35 @@ CLASSIFY = {
     "entropy": 0.47,
 }
 EMBED = {"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": [0.5, 0.5]}], "model": "m", "usage": {"prompt_tokens": 3, "total_tokens": 3}}
+# The sidecar's /v1/systemone shape (sidecar/openai-adapter/README.md): its usage
+# has input_tokens/output_tokens, not the OpenAI names.
+SYSTEMONE = {
+    "model": "m",
+    "answers": {
+        "route": {"type": "choice", "choice": "billing", "probabilities": {"billing": 0.99, "shipping": 0.01}, "confidence": 0.98},
+        "angry": {"type": "noul", "noul": 0.88},
+    },
+    "usage": {"input_tokens": 484, "output_tokens": 0},
+}
+# The sidecar's answer to a decision job on a model that isn't a decision model.
+NOT_DECISION = {
+    "error": {"message": "This model is not a decision model", "type": "not_supported_error", "param": None, "code": "not_supported"}
+}
 
 
 def fake_adapter(request, timeout=None):
-    """The adapter's three endpoints; a chat job whose last message is "fail"
-    gets an HTTP 400."""
+    """The adapter's four endpoints; a chat job whose last message is "fail"
+    gets an HTTP 400, and a decision job whose state is "not a decision model" a 501."""
     body = json.loads(request.data)
     url = request.full_url
     if url.endswith("/v1/classify"):
         return FakeResponse(json.dumps(CLASSIFY).encode())
     if url.endswith("/v1/embeddings"):
         return FakeResponse(json.dumps(EMBED).encode())
+    if url.endswith("/v1/systemone"):
+        if body.get("state") == "not a decision model":
+            raise urllib.error.HTTPError(url, 501, "nope", {}, io.BytesIO(json.dumps(NOT_DECISION).encode()))
+        return FakeResponse(json.dumps(SYSTEMONE).encode())
     if body["messages"][-1]["content"] == "fail":
         raise urllib.error.HTTPError(url, 400, "bad", {}, io.BytesIO(b'{"error":"bad request"}'))
     if body["stream"]:
@@ -152,6 +170,16 @@ JOBS = {
     "classify": {"id": "j3", "input": {"prompt": "p", "labels": [" positive", " negative"]}},
     "embed": {"id": "j4", "input": {"input": ["text"]}},
     "error": {"id": "j5", "input": {"messages": [{"role": "user", "content": "fail"}]}},
+    "systemone": {
+        "id": "j6",
+        "input": {
+            "state": "I was charged twice.",
+            "questions": {
+                "route": {"type": "choice", "instructions": "Which team?", "criteria": {"billing": None, "shipping": None}},
+                "angry": {"type": "noul", "instructions": "Is the customer angry?"},
+            },
+        },
+    },
 }
 
 # What every job returned before compliance.py existed (and must still return with
@@ -162,6 +190,7 @@ EXPECTED_OFF = {
     "classify": [CLASSIFY],
     "embed": [EMBED],
     "error": [{"error": '{"error":"bad request"}'}],
+    "systemone": [SYSTEMONE],
 }
 
 
@@ -374,7 +403,7 @@ class AllOffTests(unittest.TestCase):
 class AttestationTests(unittest.TestCase):
     def test_non_streaming_jobs_carry_the_block(self):
         with handler_state(_attestation=STATIC, _audit=None):
-            for name in ("chat", "classify", "embed"):
+            for name in ("chat", "classify", "embed", "systemone"):
                 (out,) = run_job(JOBS[name])
                 block = out.pop("compliance")
                 self.assertEqual(out, EXPECTED_OFF[name][0], "the answer itself is unchanged")
@@ -382,7 +411,10 @@ class AttestationTests(unittest.TestCase):
                 self.assertEqual(block["model"]["sha256"], "ab" * 32)
                 self.assertEqual(block["engine"], {"reflex_engine_crate_version": "0.2.0", "image_digest": "sha256:feed", "compliance_bundle": True})
                 self.assertEqual(block["gpu"], "NVIDIA GeForce RTX 4090")
-                self.assertEqual(block["job"]["endpoint"], {"chat": "chat", "classify": "classify", "embed": "embed"}[name])
+                self.assertEqual(
+                    block["job"]["endpoint"],
+                    {"chat": "chat", "classify": "classify", "embed": "embed", "systemone": "systemone"}[name],
+                )
                 if name == "classify":
                     self.assertNotIn("usage", block["job"], "a classify response has no usage to copy")
                 else:
@@ -401,6 +433,14 @@ class AttestationTests(unittest.TestCase):
     def test_errors_are_passed_through(self):
         with handler_state(_attestation=STATIC, _audit=None):
             self.assertEqual(run_job(JOBS["error"]), EXPECTED_OFF["error"])
+
+    def test_decision_job_on_a_non_decision_model_fails_with_the_sidecars_error(self):
+        job = {"id": "d", "input": dict(JOBS["systemone"]["input"], state="not a decision model")}
+        for attestation in (None, STATIC):
+            with handler_state(_attestation=attestation, _audit=None):
+                (out,) = run_job(job)
+            self.assertEqual(set(out), {"error"}, "no compliance block on an error")
+            self.assertEqual(json.loads(out["error"]), NOT_DECISION)
 
     def test_rag_sources(self):
         info = {"passages": [{"doc": "a.md", "origin": "dir"}, {"doc": "a.md", "origin": "dir"}, {"doc": "q", "origin": "request"}]}
@@ -445,14 +485,15 @@ class AuditTests(unittest.TestCase):
         outputs, lines = self.jobs_with_audit("off")
         for name in JOBS:
             self.assertEqual(json.dumps(outputs[name]), json.dumps(EXPECTED_OFF[name]), name)
-        self.assertEqual([line["job_id"] for line in lines], ["j1", "j2", "j3", "j4", "j5"])
-        self.assertEqual([line["endpoint"] for line in lines], ["chat", "chat", "classify", "embed", "chat"])
-        self.assertEqual([line["status"] for line in lines], ["ok"] * 4 + ["error"])
+        self.assertEqual([line["job_id"] for line in lines], ["j1", "j2", "j3", "j4", "j5", "j6"])
+        self.assertEqual([line["endpoint"] for line in lines], ["chat", "chat", "classify", "embed", "chat", "systemone"])
+        self.assertEqual([line["status"] for line in lines], ["ok"] * 4 + ["error", "ok"])
         self.assertEqual(lines[4]["error_class"], "http_400")
         self.assertEqual(lines[0]["usage"], CHAT["usage"])
         self.assertEqual(lines[1]["stream_chunks"], 2)
         self.assertNotIn("usage", lines[2])
         self.assertEqual(lines[3]["usage"], EMBED["usage"])
+        self.assertEqual(lines[5]["usage"], {"input_tokens": 484, "output_tokens": 0})
         for line in lines:
             self.assertEqual(line["schema"], compliance.AUDIT_SCHEMA)
             self.assertEqual(line["model_sha256"], "cd" * 32)
@@ -463,7 +504,9 @@ class AuditTests(unittest.TestCase):
 
     def test_hash_mode(self):
         _, lines = self.jobs_with_audit("hash")
-        chat, stream, classify, embed, _ = lines
+        chat, stream, classify, embed, _, decide = lines
+        self.assertEqual(decide["prompt_sha256"], compliance.sha256_of(JOBS["systemone"]["input"]))
+        self.assertEqual(decide["output_sha256"], compliance.sha256_of(SYSTEMONE["answers"]))
         self.assertEqual(chat["prompt_sha256"], compliance.sha256_of(JOBS["chat"]["input"]))
         self.assertEqual(chat["output_sha256"], hashlib.sha256(b"Hello there friend").hexdigest())
         self.assertEqual(stream["output_sha256"], hashlib.sha256(b"Hello").hexdigest())
@@ -473,7 +516,9 @@ class AuditTests(unittest.TestCase):
 
     def test_full_mode(self):
         _, lines = self.jobs_with_audit("full")
-        chat, stream, classify, embed, _ = lines
+        chat, stream, classify, embed, _, decide = lines
+        self.assertEqual(decide["prompt"], JOBS["systemone"]["input"])
+        self.assertEqual(decide["output"], SYSTEMONE["answers"])
         self.assertEqual(chat["prompt"], JOBS["chat"]["input"])
         self.assertEqual(chat["output"], "Hello there friend")
         self.assertEqual(stream["output"], "Hello")
@@ -482,7 +527,7 @@ class AuditTests(unittest.TestCase):
 
     def test_audit_with_attestation(self):
         outputs, lines = self.jobs_with_audit("off", attestation=STATIC)
-        self.assertEqual(len(lines), 5)
+        self.assertEqual(len(lines), len(JOBS))
         self.assertIn("compliance", outputs["chat"][0])
 
     def test_volume_mode_writes_one_file_per_worker(self):

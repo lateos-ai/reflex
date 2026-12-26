@@ -132,8 +132,8 @@ jobs:
   # test_compliance.py imports handler.py itself with a stub runpod module and a
   # faked adapter and download server, so the compliance wiring (and the
   # unchanged responses with every option off) is tested without the SDK.
-  # test_hub_config.py checks hub.json's presets, tests.json's JSON Schema job and
-  # that a grammar_dead_end reaches Runpod as a failed job. Python
+  # test_hub_config.py checks hub.json's presets, tests.json's JSON Schema job, the
+  # /v1/systemone routing and that a grammar_dead_end reaches Runpod as a failed job. Python
   # 3.10 is the Hub image's (Ubuntu 22.04) interpreter.
   hub-handler-syntax-check:
     runs-on: ubuntu-latest

@@ -115,6 +115,98 @@ class SchemaTestJobTests(unittest.TestCase):
         for name in ("smoke-chat-completion", "smoke-chat-completion-stream", "smoke-classify", "smoke-classify-routing"):
             self.assertIn(name, names)
 
+    def test_no_decision_job_in_the_validator(self):
+        # The validator runs the baked Qwen3-0.6B, where /v1/systemone answers 501
+        # (not a decision model) and fails the job; the decision model is a 5.8 GB
+        # download. See .runpod/README.md, "Decision jobs".
+        for t in _load("tests.json")["tests"]:
+            self.assertNotIn("questions", t["input"], t["name"])
+
+
+DECISION_MODEL = "netprojects/NVIDIA-Nemotron-3.5-Decision-8B-GGUF/NVIDIA-Nemotron-3.5-Decision-8B-Q4_K_M.gguf"
+
+
+class DecisionModelTests(unittest.TestCase):
+    def setUp(self):
+        self.hub = _load("hub.json")
+        self.inputs = {e["key"]: e["input"] for e in self.hub["config"]["env"] if "input" in e}
+
+    def test_dropdown_entry(self):
+        options = {o["value"]: o["label"] for o in self.inputs["MODEL"]["options"]}
+        self.assertIn(DECISION_MODEL, options)
+        label = options[DECISION_MODEL]
+        self.assertIn("5.8 GB", label)
+        self.assertIn("decision jobs only", label)
+        self.assertIn("questions", self.inputs["MODEL"]["description"])
+        self.assertIn('A job with "questions" runs /v1/systemone', self.hub["description"])
+
+    def test_models_json_entry(self):
+        entry = _load("models.json")["models"][DECISION_MODEL]
+        self.assertEqual(entry["sha256"], "6b3b654a98ecc3c5e42bd96fd3c61799f86e5f1407a36e4468e316488c21ebc0")
+        self.assertEqual(entry["size_bytes"], 5_831_733_120)
+        self.assertEqual(entry["license"], "openmdw-1.1")
+
+    def test_decision_preset(self):
+        presets = [p for p in self.hub["config"]["presets"] if p["defaults"]["MODEL"] == DECISION_MODEL]
+        self.assertEqual(len(presets), 1)
+        self.assertEqual(presets[0]["defaults"]["RAG"], "off", "RAG answers chat jobs, which this model can't")
+
+
+def capture_adapter(seen):
+    """An adapter that records each request's path and body and answers 200."""
+
+    def urlopen(request, timeout=None):
+        seen.append((request.full_url.rsplit("/v1/", 1)[1], json.loads(request.data)))
+        return FakeResponse(json.dumps({"model": "m", "answers": {}, "usage": {"input_tokens": 1, "output_tokens": 0}}).encode())
+
+    return urlopen
+
+
+QUESTIONS = {"angry": {"type": "noul", "instructions": "Is the customer angry?"}}
+
+
+class DecisionRoutingTests(unittest.TestCase):
+    def _run(self, job_input):
+        seen = []
+        with mock.patch("urllib.request.urlopen", capture_adapter(seen)):
+            items = list(handler.handler({"id": "j", "input": job_input}))
+        return items, seen
+
+    def test_questions_go_to_systemone_unchanged(self):
+        job = {"state": {"messages": [{"role": "user", "content": "hi"}]}, "questions": QUESTIONS}
+        items, seen = self._run(job)
+        self.assertEqual(seen, [("systemone", job)], "no stream key added, messages inside state are fine")
+        self.assertEqual(run_sdk_rule(items)[0], "COMPLETED")
+        self.assertEqual(len(items), 1)
+
+    def test_null_state_is_forwarded(self):
+        # Nemotron accepts a null state; the sidecar, not the worker, decides.
+        _, seen = self._run({"state": None, "questions": QUESTIONS})
+        self.assertIsNone(seen[0][1]["state"])
+
+    def test_questions_with_another_job_type_are_refused(self):
+        for key, value in (
+            ("labels", [" a", " b"]),
+            ("messages", [{"role": "user", "content": "hi"}]),
+            ("input", ["text"]),
+            ("rag", {"documents": ["d"]}),
+        ):
+            items, seen = self._run({"state": "s", "questions": QUESTIONS, key: value})
+            self.assertEqual(seen, [], f"{key}: nothing reaches the adapter")
+            status, error = run_sdk_rule(items)
+            self.assertEqual(status, "FAILED", key)
+            self.assertIn(f'"{key}"', error)
+            self.assertIn('"questions"', error)
+
+    def test_other_routes_are_unchanged(self):
+        for job, path in (
+            ({"prompt": "p", "labels": [" a"]}, "classify"),
+            ({"input": ["t"]}, "embeddings"),
+            ({"messages": [{"role": "user", "content": "hi"}]}, "chat/completions"),
+        ):
+            _, seen = self._run(job)
+            self.assertEqual(seen[0][0], path)
+
 
 DEAD_END = {
     "error": {
