@@ -340,7 +340,8 @@ Ampere GPU was used for this work.
 
 - Causal prefill. The same kernel with a causal mask would serve dense models' long
   prompts (at 8K, tiled attention is still 87% of Qwen3-0.6B's prefill). It would need
-  its own cubin-identity story, so it is a follow-up.
+  its own cubin-identity story, so it is a follow-up. Done since:
+  [causal-mma-attention.md](causal-mma-attention.md).
 - A resumed bidirectional prefill (the shared-state layout in
   [nemotron-decision.md](nemotron-decision.md)).
 - An f16 K/V cache for encoders. The f16 copy is made per layer, as each layer's attention runs.

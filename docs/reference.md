@@ -672,9 +672,10 @@ init. The check is `reflex_engine::preflight::inspect(&file)` /
 - `model_vram_fit` -- an element-count-based f16/f32 resident-weight estimate against
   the probed free/total VRAM: pass if it fits free, warn if it fits total but other work
   is using the GPU, fail if it exceeds total.
-- `attention_path` -- which kernel family the architecture takes (`tiled prefill +
-  fused decode`, `mla_attention`, Gemma 4's 256/512 tiled prefill, Granite's online
-  decode), and a warning when a dense head dim has no tiled/decode kernel.
+- `attention_path` -- which kernel family the architecture takes (tensor-core or
+  tiled prefill + fused decode, `mla_attention`, Gemma 4's 256/512 tiled prefill,
+  Granite's online decode), and a warning when a dense head dim has no tiled/decode
+  kernel.
 - `model_notes` -- architecture caveats such as quant-residency support or
   encoder-only restrictions.
 

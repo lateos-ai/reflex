@@ -3460,6 +3460,17 @@ impl Model {
                 scale: 1.0f32 / (head_dim as f32).sqrt(),
                 window,
             };
+            // Tensor cores (f16 weights only: f32 weights keep the f32 tiled kernel),
+            // then the tiled kernel, then the online one. `REFLEX_ATTN_TILED=0`
+            // forces the online kernel. See docs/design/causal-mma-attention.md.
+            if self.attn_tiled.enabled()
+                && self.weights_dtype == WeightsDtype::F16
+                && attn_mma_preferred(rows, start_pos, shape.group_size)
+                && attn_tiled_fits(&shape)
+                && self.attn_mma.usable(&self.device, &shape)
+            {
+                return self.attention_mma_causal(q, k_cache, v_cache, &shape);
+            }
             if attn_tiled_preferred(rows, start_pos, shape.group_size)
                 && self.attn_tiled.enabled()
                 && attn_tiled_fits(&shape)

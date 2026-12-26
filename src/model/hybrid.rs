@@ -605,6 +605,7 @@ impl Model {
             attn_online_combine_k,
             attn_impl,
             attn_tiled: TiledAttnKernels::from_env()?,
+            attn_mma: CausalMmaKernels::from_env()?,
             attn_decode: DecodeAttnKernels::from_env()?,
             decode_ops: DecodeOpKernels::from_env()?,
             quant_mma: QuantMmaKernels::from_env()?,

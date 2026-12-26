@@ -59,6 +59,10 @@ fn online_attention_matches_legacy_kernels_gqa() {
     let path = std::env::var("REFLEX_TEST_GGUF")
         .expect("set REFLEX_TEST_GGUF to a dense/MoE Qwen3 or Llama GGUF");
     let mut model = load(&path);
+    // The f32 kernels only: with f16 weights, the prefills here would otherwise take
+    // the tensor-core kernel (f16 Q/K/V/P), which has its own tests against a host
+    // reference (attention_mma_causal_tests.rs) and can't meet KERNEL_TOL.
+    model.attn_mma.set_enabled(false);
     let (hq, hkv, d) = (
         model.cfg.num_q_heads,
         model.cfg.num_kv_heads,
