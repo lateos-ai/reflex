@@ -82,6 +82,12 @@ OpenAI `list` object:
 {"input": {"input": ["What is NVIDIA NeMo Framework?"], "input_type": "query"}}
 ```
 
+**Decisions**: a job whose `input` has `questions` goes to the adapter's
+`POST /v1/systemone`, non-streaming, and its output is a one-element list holding the
+sidecar's answer object. It needs a decision model: pick Nemotron-3.5-Decision-8B in the
+Model dropdown. A `questions` job that also has `labels`, `messages`, `input` or `rag`
+fails without reaching the model. See [Decision jobs](#decision-jobs-v1systemone).
+
 **Retrieval (RAG)**: with the deploy form's RAG field set to `on`, a chat job with a `rag`
 object is answered from your documents, and its output carries the passages used. See
 [Optional RAG](#optional-rag).
@@ -98,7 +104,7 @@ happens, so the extra bandwidth is paid once at load, not per decoded token.
 
 ## Presets
 
-The deploy form offers five presets. Each one sets `MODEL`, `RAG`, `COMPLIANCE` and
+The deploy form offers six presets. Each one sets `MODEL`, `RAG`, `COMPLIANCE` and
 `AUDIT_LOG`, so switching from one to another leaves none of the first behind; every
 other field keeps its default. Every preset but the first and the last downloads its
 model when a worker starts, once per worker, or once in all with a network volume
@@ -109,6 +115,7 @@ attached (see "Where downloads go" below).
 | Intent router (fastest) | Qwen3-0.6B Q8_0, baked in | RAG off | Routing and classification with `labels`; no download, ready in 0.5 s in the table below |
 | Guardrail classifier (larger model) | Qwen3-1.7B Q4_K_M | RAG off | The same classify jobs on a model about 3x the size |
 | Embeddings | Nemotron-3.5-Embed-1B Q8_0 | RAG off | `input` jobs only; chat and classify jobs fail |
+| Decision engine (Nemotron-3.5-Decision-8B) | Nemotron-3.5-Decision-8B Q4_K_M | RAG off | `questions` jobs only (see [Decision jobs](#decision-jobs-v1systemone)); chat, classify and embedding jobs fail |
 | Chat with your documents (RAG) | Qwen2.5-7B-Instruct Q4_K_M | RAG on | Chat jobs with a `rag` field (see [Optional RAG](#optional-rag)) |
 | Compliance-audited (needs a network volume) | Qwen3-0.6B Q8_0, baked in | COMPLIANCE on, AUDIT_LOG volume | Attestations and an audit log file per worker; without a volume the worker stops at start |
 
@@ -146,6 +153,7 @@ Face when a worker starts, before it takes jobs:
 | Granite 4.0-H 350M / 1B Q8_0 | `granitehybrid` (Mamba-2 hybrid) | 0.4 / 1.6 GB | 16 GB |
 | Gemma 4 12B-it Q8_0 | `gemma4` | 12.7 GB | 24 GB |
 | Nemotron-3.5-Embed-1B Q8_0 (embeddings only) | `mistral3` (encoder) | 1.2 GB | 16 GB |
+| Nemotron-3.5-Decision-8B Q4_K_M (decision jobs only) | `mistral3` (decision encoder) | 5.8 GB | 16 GB |
 
 Checked 2026-10-23 on a Runpod A40 with this branch's engine, adapter and `handler.py`:
 every model downloads, loads and answers a chat, a streamed chat and a classify job.
@@ -180,7 +188,7 @@ ready in 11.4 s, answers embedding jobs (including `dimensions` and base64), and
   DeepSeek-V2/V3 MLA family (about 80 GB), Kolibri-1 78B, Qwen3.8-27B and Gemma 4 31B
   (48-80 GB), and real Qwen3-MoE checkpoints (MoE weights aren't kept quantized). Run
   those with the `reflex` CLI or `serverless/runpod/` on a bigger GPU.
-- **Classification runs on every model but Nemotron** and the caller contract below applies to all
+- **Classification runs on every model but the two Nemotrons** and the caller contract below applies to all
   of them, but accuracy is the model's: on the sentiment smoke test the default
   Qwen3-0.6B Q8_0 and most picks rate the review negative, while TinyLlama, Granite
   350M and Gemma 4 12B (whose instruction tuning expects its chat format) rate it
@@ -241,6 +249,89 @@ JSON as the job's `error`.
 `reflex-openai-adapter` flags, e.g. `--max-tokens-cap 1024 --default-max-tokens 128`; see
 [`sidecar/openai-adapter/README.md`](../sidecar/openai-adapter/README.md)'s flag list and
 request limits.
+
+## Decision jobs (`/v1/systemone`)
+
+A **decision model** reads a `state` (any JSON: a support ticket, a chat transcript, a
+record) and answers typed questions about it, each in one forward pass with no
+generation. The request and response are llama.cpp's `/v1/systemone` (TypeSafe's System
+One API); the full reference is
+[`sidecar/openai-adapter/README.md`](../sidecar/openai-adapter/README.md#post-v1systemone).
+A job whose `input` has `questions` is sent there as is:
+
+```json
+{"input": {
+  "state": "I was charged twice for my order last week and nobody has replied.",
+  "questions": {
+    "route":   {"type": "choice", "instructions": "Which team should handle this?",
+                "criteria": {"billing": "payments and refunds", "shipping": null, "technical": null}},
+    "urgency": {"type": "score", "instructions": "How urgent is this?",
+                "criteria": ["can wait", "this week", "today", "right now"]},
+    "angry":   {"type": "noul", "instructions": "Is the customer angry?"}
+  }
+}}
+```
+
+The job's output is a one-element list holding the answer object. This one is the
+sidecar's real answer to the same request on a T4, from `lev-Q8_0` (another decision
+model, shown here for its shape; probabilities shortened). Nemotron's numbers differ:
+
+```json
+[{"model": "lev-Q8_0",
+  "answers": {
+    "route":   {"type": "choice", "choice": "billing",
+                "probabilities": {"billing": 0.99087, "shipping": 0.00494, "technical": 0.00419},
+                "confidence": 0.98631},
+    "urgency": {"type": "score", "score": 1.32797,
+                "legend": {"0": "can wait", "1": "this week", "2": "today", "3": "right now"},
+                "probabilities": {"0": 0.04153, "1": 0.67583, "2": 0.19576, "3": 0.08687},
+                "confidence": 0.58896},
+    "angry":   {"type": "noul", "noul": 0.88407}},
+  "usage": {"input_tokens": 484, "output_tokens": 0}}]
+```
+
+- **`choice`**: `criteria` maps each option key to a description (or `null`). The answer
+  is the most probable key, every option's probability and a confidence.
+- **`score`**: `criteria` lists the levels, lowest first. The answer is the expected
+  level, the probabilities and a confidence.
+- **`noul`**: a yes/no statement. The answer is the probability that it is true.
+
+**The model.** The dropdown's decision model is **Nemotron-3.5-Decision-8B Q4_K_M**
+(`netprojects/NVIDIA-Nemotron-3.5-Decision-8B-GGUF`, OpenMDW-1.1). The "Decision engine"
+preset selects it. Its limits:
+
+- **Decision jobs only.** Chat, classify and embedding jobs on it fail with an
+  error. A decision job on any other dropdown model fails with a `501`
+  `not_supported` ("This model is not a decision model").
+- **A 5.8 GB download** at worker start. Attach a network volume so only the first worker
+  downloads it. Its weights stay Q4_K-quantized in VRAM, so it fits the default 16 GB
+  pool and the 25 GB container disk.
+- **Nemotron's request rules** (llama.cpp's): `state` may be `null`; a question takes only
+  `type`, `instructions` and `criteria`; the top level takes only `state`, `questions`,
+  `model` and an empty `assets`; up to 256 options per question. A broken rule fails the
+  job with a `400` `invalid_input` and llama.cpp's message.
+- **No streaming and no RAG.** There are no tokens to stream. RAG works by adding
+  passages to a chat message, and a decision job has no chat message to add them to.
+- **The probabilities** are calibrated with the temperatures stored in the GGUF, not for
+  your data. Check them on your own cases before thresholding on them.
+
+The `lev` and OpenJev decision models also answer `/v1/systemone`. They aren't in the
+dropdown, but you can serve one through Custom GGUF URL. With `COMPLIANCE` off its
+license is your responsibility. With `COMPLIANCE` on, the attestation records its license
+as unknown (user-supplied).
+
+**Why a job can't mix types.** A `questions` job that also carries `labels`,
+`messages`, `input` or `rag` fails with an error naming the clashing keys, and nothing
+reaches the model. Sending it to one endpoint would quietly ignore the rest of what the
+caller sent. A chat transcript *inside* `state` (`{"state": {"messages": [...]}}`) is
+fine: only top-level keys count.
+
+**Not in the Hub's test jobs.** `tests.json` runs on the baked Qwen3-0.6B, which isn't a
+decision model, so a `questions` test job would get the `501` and fail the build. The
+decision model is too large to bake in or download in the test. The route is covered by
+`test_hub_config.py` and `test_compliance.py` against a faked adapter, and the sidecar's
+`/v1/systemone` on Nemotron itself was checked on a T4 (see
+[`docs/design/nemotron-decision.md`](../docs/design/nemotron-decision.md)).
 
 ## Optional RAG
 
@@ -396,7 +487,9 @@ A streamed job ends with one more item, `{"object": "compliance.attestation", ..
 holding the same fields. Its `job` has `stream_chunks` instead of `usage`, because the
 adapter's stream chunks carry no token counts. A classify job's `job` has no `usage`
 either: the adapter's classify response has none (each label's own token count is in
-the answer's `labels`). A RAG job's `job.rag_sources` lists the
+the answer's `labels`). A decision (`questions`) job's `job` has `"endpoint":
+"systemone"` and the sidecar's own `usage`, `{"input_tokens": ..., "output_tokens": 0}`,
+copied as is. A RAG job's `job.rag_sources` lists the
 documents its passages came from. `image_digest` is whatever the image was built with
 (`--build-arg REFLEX_IMAGE_DIGEST=...`). The Hub build passes none, so it is `null`.
 Error outputs are passed through unchanged.
@@ -421,7 +514,7 @@ ones):
 ```
 
 A failed job has `"status": "error"` and an `error_class` (`http_400`, `connection`,
-`stream`, `rag`, `rag_off`, ...). `AUDIT_LOG_CONTENT=hash` adds `prompt_sha256` (of the
+`stream`, `rag`, `rag_off`, `ambiguous_job`, ...). `AUDIT_LOG_CONTENT=hash` adds `prompt_sha256` (of the
 job input as canonical JSON) and `output_sha256` (of the answer text; for classify,
 the labels). `full` adds `prompt` and `output` as sent instead. Embedding vectors are
 never logged. With `stdout` the lines go to the worker's Runpod logs. With `volume`

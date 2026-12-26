@@ -316,6 +316,8 @@ def observe(item, outcome):
         outcome["output"] = (choices[0].get("message") or {}).get("content")
     elif outcome.get("endpoint") == "classify":
         outcome["output"] = {"label": item.get("label"), "labels": item.get("labels")}
+    elif outcome.get("endpoint") == "systemone":
+        outcome["output"] = item.get("answers")
 
 
 def output_of(outcome):
@@ -339,8 +341,8 @@ def utc_now():
 
 def audit_record(event, outcome, started_utc, latency_ms, model_sha256, image_digest, content):
     """One audit line. The prompt is the job input as received; the output is the
-    answer text for chat, the labels for classify, and never the vectors for
-    embeddings."""
+    answer text for chat, the labels for classify, the answers for systemone, and
+    never the vectors for embeddings."""
     record = {
         "schema": AUDIT_SCHEMA,
         "job_id": event.get("id"),
