@@ -487,10 +487,99 @@ round trip, both builds.
 - `nvcc --resource-usage`, sm_75/80/86/89/90: no spills. d128 uses 165-168 registers
   and d64 uses 126-128.
 
-**Not measured.** The sm_80+ path (one `m16n8k16` instead of two `m16n8k8`) is compiled
-and register-checked but was not run: no Ampere GPU was used for this work. Real
-Kolibri-1 (A100 80 GB only) wasn't run either. Its window and group-12 shapes are
-covered by the host-reference test, and its d64 fixture by the nightly.
+**Not measured on the T4.** The sm_80+ path (one `m16n8k16` instead of two `m16n8k8`,
+no `(128, 3)` launch bound) can't run on sm_75; it was measured on an A10G afterwards
+(next section). Real Kolibri-1 (A100 80 GB only) wasn't run. Its window and group-12
+shapes are covered by the host-reference test, and its d64 fixture by the nightly.
+
+## Results on Ampere (A10G, 2026-12-26)
+
+The first run of the sm_80+ code path. NVIDIA A10G (AWS g5.xlarge, sm_86, driver
+595.91, CUDA 13.2), `REFLEX_CUDA_ARCH=sm_86` cubin, default f16 weights and f32 KV cache
+unless noted. Base is the same master as on the T4 (#78), built from its own tree.
+
+**Correctness: the k16 path is right.** Every check passed:
+- **Host reference** (`causal_mma_attention_matches_host_reference`, the same 31
+  shapes): worst relative L2 1.68e-4 against f64 on the f16-rounded inputs and 4.41e-4
+  on the raw f32 inputs, the same figures as the T4's two-k8 path.
+- **Whole prefill, tensor cores vs the f32 tiled kernel** (first-token logits):
+  Qwen3-0.6B 1.02e-3 (917 tokens, d128; T4 9.1e-4), TinyLlama 6.0e-4 (1,067 tokens,
+  d64), Mistral 7B 5.2e-4 (1,053 tokens, d128). All are inside the expected 5e-4 to
+  1.5e-3 band and under the 3e-3 bar, and the 8 greedy ids are identical on all three.
+- **Greedy 32 tokens, base vs new** (`reflex check --weights f16`, the T4 round's three
+  prompts per model, 35 to ~2,900 tokens): identical on all 15 prompts across
+  Qwen3-0.6B, 1.7B and 4B, TinyLlama and Mistral 7B. The llama.cpp comparison wasn't
+  repeated: the llama-server binary on that box was built for a different host CPU.
+
+**Invariants.**
+- With `REFLEX_CUDA_ARCH=sm_86`, all 35 cubins the base build produces are
+  byte-identical in the new build. The new build adds only `attention_mma_d64` and
+  `attention_mma_d128`.
+- `nvcc --resource-usage`, sm_80/86/89/90: no spills. d128 uses 165-166 registers and
+  d64 126-127.
+
+**Kernel times** (`attention_mma_crossover_timings`, µs per call, fresh prefill):
+
+| shape | rows | online | tiled (f32) | tensor cores | tensor cores, f16 cache |
+|---|---:|---:|---:|---:|---:|
+| d128, 16 q / 8 kv | 64 | 50 | 33 | 14 | 11 |
+| | 512 | 1,885 | 344 | 82 | 68 |
+| | 2,048 | 28,417 | 2,591 | 480 | 426 |
+| | 8,192 | | 33,727 | 5,170 | 4,916 |
+| d128, 32 q / 8 kv | 512 | 3,706 | 462 | 110 | 96 |
+| | 2,048 | 56,670 | 4,706 | 801 | 747 |
+| | 8,192 | | 65,871 | 9,505 | 9,256 |
+| d64, 32 q / 4 kv | 512 | 2,463 | 234 | 61 | 56 |
+| | 2,048 | 39,583 | 2,514 | 426 | 411 |
+| | 8,192 | | 36,500 | 5,046 | 4,994 |
+
+From 512 rows up the tensor cores run 3.8-7.2x faster than the tiled kernel. That is
+less than the T4's 5.6-12.7x because the A10G's f32 tiled kernel is itself 1.8-3.1x faster
+than the T4's. The 8K, 16 q case is 275 GFLOP in 5.2 ms, ~53 TFLOPS. At 8 fresh rows the
+online kernel is still faster (5.9 µs vs 10.6 µs), so the 64-row threshold holds.
+
+**Resumed prefills** (`..._resumed`, µs per layer, 16 q / 8 kv, d128, 1,489 cached):
+
+| rows | online | tiled | tensor cores | tensor cores, f16 cache |
+|---:|---:|---:|---:|---:|
+| 2 | 395 | 672 | 157 | 109 |
+| 17 | 774 | 699 | 161 | 120 |
+| 41 | 1,744 | 694 | 164 | 128 |
+| 82 | 3,299 | 726 | 171 | 135 |
+
+The resumed rule (tensor cores from 2 rows) holds on Ampere too. The narrowest case is
+d64, 32 q / 4 kv at 2 rows: 122 µs against online's 147 µs.
+
+**Whole prefill** (`REFLEX_PREFILL_PROFILE=1`, GPU time, the same prompts and method as
+the T4 table):
+
+| model | tokens | attention, base → new | prefill, base → new | speedup | attention share, new |
+|---|---:|---:|---:|---:|---:|
+| Qwen3-0.6B | 507 | 10.1 → 2.3 ms | 34.4 → 26.5 ms | 1.30x | 9% |
+| | 2,066 | 76.9 → 14.0 ms | 153.9 → 91.1 ms | 1.69x | 15% |
+| | 8,112 | 927 → 139 ms | 1,184 → 395 ms | 3.00x | 35% |
+| TinyLlama 1.1B | 517 | 6.2 → 1.5 ms | 43.9 → 39.2 ms | 1.12x | 4% |
+| | 2,035 | 53.8 → 8.2 ms | 168.7 → 123.0 ms | 1.37x | 7% |
+| | 8,070 | 779 → 106 ms | 1,194 → 521 ms | 2.29x | 20% |
+| Mistral 7B | 518 | 16.2 → 3.1 ms | 194.9 → 181.7 ms | 1.07x | 2% |
+| | 2,059 | 151 → 24.7 ms | 763 → 638 ms | 1.20x | 4% |
+| | 8,031 | 2,051 → 296 ms | 4,303 → 2,562 ms | 1.68x | 12% |
+
+Attention got 4.1-7.3x faster. The 5x floor set for the T4 isn't met at ~500 tokens
+(4.1-5.2x), where attention is 2-9% of the prefill either way.
+
+**Agent relay hop** (same setup as the T4: Qwen3-0.6B, 1,604-token pinned prefix, 20
+hops of 32 tokens, 3 rounds per side alternating, p50):
+
+| KV cache | first token, base → new | round trip, base → new |
+|---|---:|---:|
+| f32 | 29.1 → 13.2 ms | 163.7 → 148.4 ms |
+| f16 | 28.0 → 10.8 ms | 152.3 → 135.2 ms |
+
+**Cold start** (unchanged, as designed):
+- `reflex generate`, short prompt, n = 10 interleaved: p50 393.8 ms base, 393.0 ms new.
+- `scripts/prove_it.sh` (n = 5, `system1`): total p50 373.8 ms base, 372.5 ms new,
+  against 451.4 ms in `bench/baseline-a10g.json`.
 
 ## Not in scope
 
