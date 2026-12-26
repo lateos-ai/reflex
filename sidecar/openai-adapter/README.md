@@ -328,8 +328,10 @@ limits work as for chat.
 
 Typed answers from a **decision model**, in the shape of llama.cpp's `/v1/systemone`
 (TypeSafe's System One API). A decision model reads a `state` and answers each question
-in one forward pass, with no generation. Supported GGUFs: `lev` (ggml-org's `lev-GGUF`)
-and `openjev` (OpenJev, text only), told apart by their `{arch}.decision.type` metadata.
+in one forward pass, with no generation. Supported GGUFs: `lev` (ggml-org's `lev-GGUF`),
+`openjev` (OpenJev, text only) and `nvidia-nemotron-decision`
+(NVIDIA-Nemotron-3.5-Decision-8B, e.g. `netprojects/NVIDIA-Nemotron-3.5-Decision-8B-GGUF`),
+told apart by their `{arch}.decision.type` metadata.
 Start the sidecar on the GGUF as on any other.
 
 ```
@@ -381,8 +383,13 @@ request.
     expected level, the levels as `legend`, the probabilities and a confidence.
   - `noul`: absent, or `{"true": ..., "false": ...}` descriptions. The answer is the
     probability that the statement is true (`lev` reads it from a 9-step rating scale).
-- At most 52 options per question on OpenJev and 255 on lev (labels `A`-`Z`, then the
-  single-token two-letter codes).
+- At most 52 options per question on OpenJev, 255 on lev and 256 on Nemotron (labels
+  `A`-`Z`, then the model's further codes).
+- Nemotron follows llama.cpp's rules for it:
+  - `state` may be `null`, and is written as Python `json.dumps` would write it;
+  - a `score` question takes 2 up to the 256 levels;
+  - a question takes only `type`, `instructions` and `criteria`;
+  - the top level takes only `state`, `questions`, `model` and an empty `assets`.
 - `usage.input_tokens` counts every evaluated prompt in full (lev shows a `choice`
   question twice, the second time with the options reversed).
 
@@ -398,10 +405,20 @@ to 10 levels`, too many options, ...), and `501` `not_supported` for a model tha
 a decision model, for `kev` and `laya` decision models, and for any image (`images`
 data URLs or `image_url` parts in a chat state).
 
-**Speed:** on the Qwen3.5 hybrid models the engine evaluates prompts one token at a
-time, about 25 ms per evaluated token for lev on a T4. The example above takes ~7 s
-warm, against ~0.3 s for llama-server; see
-[docs/design/decision-models.md](../../docs/design/decision-models.md#results).
+On Nemotron each question is one full bidirectional read of its own prompt, so nothing
+is shared between questions.
+
+**Speed (T4).** From process start to the first answer:
+- lev `Q8_0`: 1.7 s, against 3.5 s for llama-server.
+- Nemotron-3.5-Decision-8B `Q4_K_M`: 1.60 s, against 3.11 s.
+
+Warm, llama-server is as fast or faster:
+- lev: 330 ms against 300 ms;
+- Nemotron: 189 ms against 160 ms per one-question request, and 606 ms against 447 ms
+  for three questions (llama-server runs its matmuls on 8-bit activations).
+
+See [docs/design/decision-models.md](../../docs/design/decision-models.md#results) and
+[docs/design/nemotron-decision.md](../../docs/design/nemotron-decision.md#against-llamacpp).
 
 ### `POST /v1/embeddings`
 

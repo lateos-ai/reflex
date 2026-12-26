@@ -15,11 +15,13 @@
 //
 // Block tile: 64 output rows (weight rows) by MT*16 input rows, 4 warps. Each
 // k step stages one 256-element super-block per weight row and the matching 256
-// activations per input row in shared memory; the next step's bytes are loaded
-// into registers while this one computes. Warp w owns weight rows 16w..16w+16 as
-// two n8 tiles and every m16 tile of the block. A fragments come in through
-// `ldmatrix`. The wide tile (`gemm_q*_mma_m8_kernel`, below) carries 128 input
-// rows with the same warps and per-element math.
+// activations per input row in shared memory (below sm_80, the activations in two
+// halves of 128); the next stage's bytes are loaded into registers while this one
+// computes. Warp w owns weight rows 16w..16w+16 as two n8 tiles and every m16
+// tile of the block. A fragments come in through `ldmatrix`. The last row block
+// of a GEMM runs with just enough m16 tiles for its rows (`gemm_q_mma_entry`).
+// The wide tile (`gemm_q*_mma_m8_kernel`, below) carries 128 input rows with the
+// same warps and per-element math.
 //
 // Fragments (PTX ISA, mma m16n8k16 .f16, groupID g = lane/4, t = lane%4):
 //   A (activations, row-major): a0 = (g, 2t..2t+1), a1 = (g+8, 2t..),
@@ -75,7 +77,6 @@
 #define QMMA_BN 64                   // weight rows per block
 #define QMMA_BK 256                  // K per stage: one super-block
 #define QMMA_THREADS 128             // 4 warps
-#define QMMA_A_STRIDE (QMMA_BK + 8)  // halves per staged activation row (bank-conflict pad)
 
 __device__ __forceinline__ float qmma_le_f16(const unsigned char* b) {
     unsigned short bits = (unsigned short)b[0] | ((unsigned short)b[1] << 8);
@@ -296,6 +297,24 @@ __device__ __forceinline__ void qmma_cp_wait() {
 // y: [splits, rows, out_features] f32, every element written. in_features must
 // be a multiple of 256; every split's range must be non-empty.
 // Grid: (ceil(out/64), ceil(rows/(16*MT)), splits), block 128.
+//
+// One block's work: the MT m16 tiles from input row m0, with `smem` holding
+// `qmma_smem_bytes<Q, MT>()` bytes (the activation tile, then the weight rows).
+//
+// Activation columns staged at a time: the whole super-block from sm_80 up,
+// half of it below. The half stage shrinks a Q4_K block's shared memory from
+// 43 to 26.6 KB, so two blocks share a T4 SM (64 KB) and one's dequantization
+// overlaps the other's MMAs: 6-7% off a Nemotron-3.5-Decision-8B read. (Q6_K,
+// at 32.8 KB, still runs one block per SM; a quarter stage, which would fit
+// two, measured no faster.) The k order is the same, and so are the bits.
+__host__ __device__ constexpr int qmma_ak() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    return QMMA_BK / 2;
+#else
+    return QMMA_BK;
+#endif
+}
+
 template <typename Q, int MT>
 __device__ __forceinline__ void gemm_q_mma_impl(
     const unsigned char* __restrict__ w,
@@ -304,15 +323,21 @@ __device__ __forceinline__ void gemm_q_mma_impl(
     unsigned int rows,
     unsigned int in_features,
     unsigned int out_features,
-    unsigned int kb_per_split) {
+    unsigned int kb_per_split,
+    unsigned int m0,
+    unsigned char* smem) {
 #if GEMM_Q_MMA_ENABLED
     constexpr int BM = 16 * MT;
-    constexpr int A_CHUNKS = BM * (QMMA_BK / 8) / QMMA_THREADS;  // 16-byte chunks per thread
+    constexpr int AK = qmma_ak();
+    constexpr int A_STRIDE = AK + 8;  // halves per staged activation row (bank-conflict pad)
+    constexpr int A_CHUNKS = BM * (AK / 8) / QMMA_THREADS;  // 16-byte chunks per thread
+    constexpr int HALVES = QMMA_BK / AK;  // activation stages per super-block
+    constexpr int S_PER = AK / 16;        // k16 steps per stage
     constexpr int W_CHUNKS_TOTAL = QMMA_BN * Q::kChunks;
     constexpr int W_CHUNKS = (W_CHUNKS_TOTAL + QMMA_THREADS - 1) / QMMA_THREADS;
 
-    __shared__ __align__(16) __half As[BM * QMMA_A_STRIDE];
-    __shared__ __align__(16) unsigned char Ws[QMMA_BN * Q::kSmemStride];
+    __half* As = reinterpret_cast<__half*>(smem);
+    unsigned char* Ws = smem + BM * A_STRIDE * sizeof(__half);
 
     const unsigned int tid = threadIdx.x;
     const unsigned int warp = tid >> 5;
@@ -320,7 +345,6 @@ __device__ __forceinline__ void gemm_q_mma_impl(
     const unsigned int g = lane >> 2;
     const unsigned int t = lane & 3u;
     const unsigned int n0 = blockIdx.x * QMMA_BN;
-    const unsigned int m0 = blockIdx.y * BM;
     const unsigned int nblocks = in_features / QMMA_BK;
     const unsigned long long row_bytes = (unsigned long long)nblocks * Q::kBytes;
     const unsigned int kb_begin = blockIdx.z * kb_per_split;
@@ -330,18 +354,21 @@ __device__ __forceinline__ void gemm_q_mma_impl(
     uint4 a_reg[A_CHUNKS];
     uint4 w_reg[W_CHUNKS];
 
-    // Global -> registers for super-block column kb. Rows past the matrix load zeros.
-    auto load = [&](unsigned int kb) {
+    // Global -> registers: activation stage h of super-block column kb, and
+    // that column's weights. Rows past the matrix load zeros.
+    auto load_a = [&](unsigned int kb, unsigned int h) {
         #pragma unroll
         for (int i = 0; i < A_CHUNKS; i++) {
             const unsigned int c = tid + i * QMMA_THREADS;
-            const unsigned int r = c / (QMMA_BK / 8);
-            const unsigned int col = (c % (QMMA_BK / 8)) * 8;
+            const unsigned int r = c / (AK / 8);
+            const unsigned int col = h * AK + (c % (AK / 8)) * 8;
             const unsigned int gr = m0 + r;
             a_reg[i] = gr < rows
                 ? *reinterpret_cast<const uint4*>(x16 + (unsigned long long)gr * in_features + kb * QMMA_BK + col)
                 : make_uint4(0, 0, 0, 0);
         }
+    };
+    auto load_w = [&](unsigned int kb) {
         #pragma unroll
         for (int i = 0; i < W_CHUNKS; i++) {
             const unsigned int c = tid + i * QMMA_THREADS;
@@ -355,14 +382,16 @@ __device__ __forceinline__ void gemm_q_mma_impl(
         }
     };
     // Registers -> shared memory.
-    auto store = [&]() {
+    auto store_a = [&]() {
         #pragma unroll
         for (int i = 0; i < A_CHUNKS; i++) {
             const unsigned int c = tid + i * QMMA_THREADS;
-            const unsigned int r = c / (QMMA_BK / 8);
-            const unsigned int col = (c % (QMMA_BK / 8)) * 8;
-            *reinterpret_cast<uint4*>(As + r * QMMA_A_STRIDE + col) = a_reg[i];
+            const unsigned int r = c / (AK / 8);
+            const unsigned int col = (c % (AK / 8)) * 8;
+            *reinterpret_cast<uint4*>(As + r * A_STRIDE + col) = a_reg[i];
         }
+    };
+    auto store_w = [&]() {
         #pragma unroll
         for (int i = 0; i < W_CHUNKS; i++) {
             const unsigned int c = tid + i * QMMA_THREADS;
@@ -395,40 +424,57 @@ __device__ __forceinline__ void gemm_q_mma_impl(
         }
     }
 
-    load(kb_begin);
-    store();
+    load_a(kb_begin, 0);
+    load_w(kb_begin);
+    store_a();
+    store_w();
     __syncthreads();
     for (unsigned int kb = kb_begin; kb < kb_end; kb++) {
-        if (kb + 1 < kb_end) {
-            load(kb + 1);
-        }
         const unsigned char* blk0 = block_at(warp * 16u + g, kb);
         const unsigned char* blk1 = block_at(warp * 16u + g + 8u, kb);
         typename Q::State st[2];
         Q::begin(blk0, &st[0]);
         Q::begin(blk1, &st[1]);
         #pragma unroll
-        for (unsigned int s = 0; s < QMMA_BK / 16; s++) {
-            if (Q::new_scales(s)) {
-                Q::step(blk0, s, &st[0]);
-                Q::step(blk1, s, &st[1]);
+        for (int h = 0; h < HALVES; h++) {
+            // Prefetch the next stage into registers: this column's next
+            // activation half, or the next column's first half and weights.
+            const bool last_h = h == HALVES - 1;
+            const bool next_kb = last_h && kb + 1 < kb_end;
+            if (!last_h) {
+                load_a(kb, h + 1);
+            } else if (next_kb) {
+                load_a(kb + 1, 0);
+                load_w(kb + 1);
             }
-            unsigned int b[2][2];
-            Q::b_frag(blk0, s, t, st[0], &b[0][0], &b[0][1]);
-            Q::b_frag(blk1, s, t, st[1], &b[1][0], &b[1][1]);
             #pragma unroll
-            for (int mt = 0; mt < MT; mt++) {
-                // Rows are 528 bytes apart, so the 8 rows of each 8x8 matrix
-                // sit on 8 different 16-byte bank groups.
-                unsigned int a[4];
-                qmma_ldsm_a(a, As + (mt * 16 + (lane & 7u) + 8u * ((lane >> 3) & 1u)) * QMMA_A_STRIDE + s * 16 + 8u * (lane >> 4));
-                qmma_mma2(acc[mt][0], acc[mt][1], a, b[0], b[1]);
+            for (unsigned int sl = 0; sl < S_PER; sl++) {
+                const unsigned int s = h * S_PER + sl;
+                if (Q::new_scales(s)) {
+                    Q::step(blk0, s, &st[0]);
+                    Q::step(blk1, s, &st[1]);
+                }
+                unsigned int b[2][2];
+                Q::b_frag(blk0, s, t, st[0], &b[0][0], &b[0][1]);
+                Q::b_frag(blk1, s, t, st[1], &b[1][0], &b[1][1]);
+                #pragma unroll
+                for (int mt = 0; mt < MT; mt++) {
+                    // Rows are 528, 272 or 144 bytes apart, an odd number of
+                    // 16-byte bank groups, so the 8 rows of each 8x8 matrix
+                    // sit on 8 different groups.
+                    unsigned int a[4];
+                    qmma_ldsm_a(a, As + (mt * 16 + (lane & 7u) + 8u * ((lane >> 3) & 1u)) * A_STRIDE + sl * 16 + 8u * (lane >> 4));
+                    qmma_mma2(acc[mt][0], acc[mt][1], a, b[0], b[1]);
+                }
             }
-        }
-        __syncthreads();
-        if (kb + 1 < kb_end) {
-            store();
             __syncthreads();
+            if (!last_h || next_kb) {
+                store_a();
+                if (next_kb) {
+                    store_w();
+                }
+                __syncthreads();
+            }
         }
     }
 
@@ -455,6 +501,47 @@ __device__ __forceinline__ void gemm_q_mma_impl(
 #endif
 }
 
+// Shared memory `gemm_q_mma_impl<Q, MT>` uses: BM staged activation rows of
+// `qmma_ak() + 8` halves, then 64 staged weight rows (the activation rows
+// end on a 16-byte boundary).
+template <typename Q, int MT>
+__host__ __device__ constexpr int qmma_smem_bytes() {
+    return 16 * MT * (qmma_ak() + 8) * (int)sizeof(__half) + QMMA_BN * (int)Q::kSmemStride;
+}
+
+// A block whose rows end inside its tile runs the instantiation with just
+// enough m16 tiles (`live`) for them, so the last row block of a GEMM whose
+// rows aren't a multiple of 16 * MT doesn't do MMAs on padding. The choice is
+// made once per block, outside the k loop (a per-tile branch inside it cost
+// 20% on a T4). Each output element's products are added in the same order
+// whatever the instantiation, so the bits don't change.
+template <typename Q, int MT>
+__device__ __forceinline__ void gemm_q_mma_entry(
+    const unsigned char* __restrict__ w,
+    const __half* __restrict__ x16,
+    float* __restrict__ y,
+    unsigned int rows,
+    unsigned int in_features,
+    unsigned int out_features,
+    unsigned int kb_per_split) {
+#if GEMM_Q_MMA_ENABLED
+    __shared__ __align__(16) unsigned char smem[qmma_smem_bytes<Q, MT>()];
+    const unsigned int m0 = blockIdx.y * 16u * MT;
+    const unsigned int live = min((unsigned int)MT, (rows - m0 + 15u) / 16u);
+    // (MT > n ? n : MT) keeps every instantiation valid; the branch is only
+    // taken when live < MT.
+    if (MT > 1 && live == 1) {
+        gemm_q_mma_impl<Q, 1>(w, x16, y, rows, in_features, out_features, kb_per_split, m0, smem);
+    } else if (MT > 2 && live == 2) {
+        gemm_q_mma_impl<Q, (MT > 2 ? 2 : MT)>(w, x16, y, rows, in_features, out_features, kb_per_split, m0, smem);
+    } else if (MT > 3 && live == 3) {
+        gemm_q_mma_impl<Q, (MT > 3 ? 3 : MT)>(w, x16, y, rows, in_features, out_features, kb_per_split, m0, smem);
+    } else {
+        gemm_q_mma_impl<Q, MT>(w, x16, y, rows, in_features, out_features, kb_per_split, m0, smem);
+    }
+#endif
+}
+
 #define GEMM_Q_MMA_ENTRY(NAME, Q, MT)                                              \
     extern "C" __global__ void __launch_bounds__(QMMA_THREADS)                     \
     gemm_##NAME##_mma_m##MT##_kernel(                                              \
@@ -465,8 +552,8 @@ __device__ __forceinline__ void gemm_q_mma_impl(
         unsigned int in_features,                                                  \
         unsigned int out_features,                                                 \
         unsigned int kb_per_split) {                                               \
-        gemm_q_mma_impl<Q, MT>(w, x16, y, rows, in_features, out_features,         \
-                               kb_per_split);                                      \
+        gemm_q_mma_entry<Q, MT>(w, x16, y, rows, in_features, out_features,        \
+                                kb_per_split);                                     \
     }
 
 GEMM_Q_MMA_ENTRY(q4k, QmmaQ4K, 1)

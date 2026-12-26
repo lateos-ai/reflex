@@ -181,6 +181,163 @@ impl Model {
         })
     }
 
+    /// A decision read ([`Pooling::DecisionReadout`]): `ids` through every layer
+    /// with bidirectional attention, returning only the last row's final hidden
+    /// state (before the output norm), the one the label logits come from.
+    /// The last layer still writes every row's K and V (each row is a key the
+    /// last query attends to), but its query, attention, output projection and
+    /// FFN run on the last row alone, as llama.cpp prunes a graph to its
+    /// output rows. Those 1-row matmuls take the GEMV path, so the last row
+    /// differs from a full batched layer by summation order only.
+    pub(super) fn decision_read(&self, ids: &[u32]) -> Result<CudaSlice<f32>, ReflexError> {
+        let Some((last_layer, layers)) = self.layers.split_last() else {
+            return Err(crate::reflex_err!(Other, "internal: model has no layers"));
+        };
+        let LayerWeights::Dense(last_layer) = last_layer else {
+            let (_ids, hidden, _k, _v, _seq_len) =
+                self.prefill_dense_batched_ids(ids.to_vec(), None, 0)?;
+            return self.last_row(&hidden, ids.len(), self.cfg.hidden_size);
+        };
+        if ids.is_empty() {
+            return Err(ReflexError::InvalidInput(
+                "encode produced no tokens".to_string(),
+            ));
+        }
+        let rows = ids.len();
+        let (mut k_caches, mut v_caches) = self.alloc_dense_kv_caches(None, 0, rows, 0)?;
+
+        let prof = prefill_profile_begin(&self.device)?;
+        let hidden_size = self.cfg.hidden_size;
+        let mut host_embd = vec![0.0f32; rows * hidden_size];
+        for (row, &token_id) in ids.iter().enumerate() {
+            host_embd[row * hidden_size..(row + 1) * hidden_size]
+                .copy_from_slice(&self.token_embd.row(token_id)?);
+        }
+        let mut hidden = self
+            .device
+            .htod_sync_copy(&host_embd)
+            .map_err(|e| crate::gpu_err!(e, "embedding htod: {e}"))?;
+        prof_mark(PrefillPhase::Embed, LayerKind::Layer)?;
+
+        for (layer_idx, layer) in layers.iter().enumerate() {
+            hidden = self.forward_layer_batched(
+                layer,
+                hidden,
+                0,
+                rows,
+                &mut k_caches[layer_idx],
+                &mut v_caches[layer_idx],
+            )?;
+        }
+        let n = layers.len();
+        let last = self.forward_layer_dense_readout(
+            last_layer,
+            &hidden,
+            rows,
+            &mut k_caches[n],
+            &mut v_caches[n],
+        )?;
+        if let Some(p) = prof {
+            p.finish(rows)?;
+        }
+        Ok(last)
+    }
+
+    /// [`Self::forward_layer_dense_batched`] over `rows` rows of `hidden`
+    /// that keeps only the last row: K and V for every row, everything else
+    /// for the last one. Returns that row's layer output.
+    fn forward_layer_dense_readout(
+        &self,
+        layer: &DenseLayerWeights,
+        hidden: &CudaSlice<f32>,
+        rows: usize,
+        k_cache: &mut KvBuf,
+        v_cache: &mut KvBuf,
+    ) -> Result<CudaSlice<f32>, ReflexError> {
+        let cfg = &self.cfg;
+        let (hd, eps) = (cfg.hidden_size, cfg.rmsnorm_eps);
+        let last_pos = rows - 1;
+        let normed = self.rmsnorm(hidden, layer.attn_norm.f32()?, rows, hd, eps)?;
+        let normed_last = self.last_row(&normed, rows, hd)?;
+        let mut k = self.gemm(&normed, &layer.attn_k, rows)?;
+        let mut v = self.gemm(&normed, &layer.attn_v, rows)?;
+        let mut q = self.gemm(&normed_last, &layer.attn_q, 1)?;
+        if let Some(b) = &layer.attn_bias {
+            self.add_rows_inplace(&mut q, b.q.f32()?)?;
+            self.add_rows_inplace(&mut k, b.k.f32()?)?;
+            self.add_rows_inplace(&mut v, b.v.f32()?)?;
+        }
+        prof_mark(PrefillPhase::QkvGemm, LayerKind::Layer)?;
+        if let Some(qn) = &layer.attn_q_norm {
+            q = self.rmsnorm(&q, qn.f32()?, cfg.num_q_heads, cfg.head_dim, eps)?;
+        }
+        if let Some(kn) = &layer.attn_k_norm {
+            k = self.rmsnorm(&k, kn.f32()?, rows * cfg.num_kv_heads, cfg.head_dim, eps)?;
+        }
+        self.rope_batch(
+            &mut q,
+            last_pos,
+            cfg.num_q_heads,
+            cfg.head_dim,
+            cfg.rotary_dim,
+            1,
+            cfg.rope_base,
+            cfg.rope_type,
+        )?;
+        self.rope_batch(
+            &mut k,
+            0,
+            cfg.num_kv_heads,
+            cfg.head_dim,
+            cfg.rotary_dim,
+            rows,
+            cfg.rope_base,
+            cfg.rope_type,
+        )?;
+        self.encoder_temp_scale(&mut q, last_pos, 1, cfg.num_q_heads * cfg.head_dim)?;
+        prof_mark(PrefillPhase::NormRope, LayerKind::Layer)?;
+
+        let kv_stride = cfg.num_kv_heads * cfg.head_dim;
+        self.kv_store_kv(
+            *k.device_ptr(),
+            *v.device_ptr(),
+            k_cache,
+            v_cache,
+            0,
+            rows * kv_stride,
+        )?;
+        prof_mark(PrefillPhase::KvCopy, LayerKind::Layer)?;
+        let k_view = k_cache.view(0..rows * kv_stride);
+        let v_view = v_cache.view(0..rows * kv_stride);
+        // One query row at the last position: bidirectional attention lets
+        // it see all `rows` positions.
+        let attn_out = self.attention_prefill(
+            &q,
+            &k_view,
+            &v_view,
+            cfg.num_q_heads,
+            cfg.num_kv_heads,
+            cfg.head_dim,
+            last_pos,
+            1,
+            0,
+        )?;
+        prof_mark(PrefillPhase::Attention, LayerKind::Layer)?;
+        let o_proj = self.gemm(&attn_out, &layer.attn_output, 1)?;
+        let mut post_attn = self.last_row(hidden, rows, hd)?;
+        self.add_inplace(&mut post_attn, &o_proj)?;
+        prof_mark(PrefillPhase::OProj, LayerKind::Layer)?;
+
+        let ffn_normed = self.rmsnorm(&post_attn, layer.ffn_norm.f32()?, 1, hd, eps)?;
+        let gate = self.gemm(&ffn_normed, &layer.ffn_gate, 1)?;
+        let up = self.gemm(&ffn_normed, &layer.ffn_up, 1)?;
+        let activated = self.silu_and_mul(&gate, &up, cfg.ffn_hidden_size)?;
+        let down = self.gemm(&activated, &layer.ffn_down, 1)?;
+        self.add_inplace(&mut post_attn, &down)?;
+        prof_mark(PrefillPhase::Ffn, LayerKind::Layer)?;
+        Ok(post_attn)
+    }
+
     pub(super) fn mean_pool(
         &self,
         enc: &EncoderModel,

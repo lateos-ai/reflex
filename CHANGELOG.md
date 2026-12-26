@@ -5,6 +5,19 @@ What has been built, in order. Measurements live in
 
 ## Unreleased
 
+- **Faster warm Nemotron-3.5-Decision reads.** On a T4, a warm one-question
+  `/v1/systemone` request takes 189 ms instead of 227 ms (llama.cpp: 160 ms), and a
+  three-question one 606 ms instead of 703 ms (llama.cpp: 447 ms). The first answer from
+  a cold process takes 1.60 s instead of 1.63 s (llama.cpp: 3.11 s). The reads were
+  bound by the tensor-core matmuls. The rest of llama.cpp's lead comes from its 8-bit
+  activations; see docs/design/nemotron-decision.md, "Warm latency".
+  - `gemm_q_mma.cu`: the last row block of a GEMM runs only the m16 tiles its rows need,
+    and below sm_80 the narrow kernel stages activations in halves of a super-block, so
+    two Q4_K blocks fit on a T4 SM. Both leave the results bit-identical, for every
+    model on the quantized-resident prefill path.
+  - A decision read runs the last layer's query, attention, output projection and FFN
+    for the mask row only (`Model::decision_read`). Label logits move by ~1e-3 (summation
+    order); the answers to the 21-request comparison set move by at most 5.8e-5.
 - **Runpod Hub: decision jobs on `/v1/systemone`.** A Hub job whose input has
   `questions` (plus `state`) goes to the sidecar's `POST /v1/systemone`, non-streaming.
   The sidecar's answer object is the job's output. A `4xx`/`5xx` fails the job with the

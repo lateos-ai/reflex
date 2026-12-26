@@ -90,9 +90,10 @@ as a decision encoder: `Pooling::DecisionReadout` in `parse_encoder_config`, and
 `Model::is_decision_encoder`. The YaRN and query-temperature handling is the
 embedding model's, unchanged. Such a model answers only `Model::label_logits`:
 - Generation, System1 and `embed` return `invalid_input`.
-- Each prompt is one full read: `prefill_dense_batched_ids`, whose attention is
-  bidirectional on an encoder, then the final norm on the last row and a
-  gather-GEMV of the label rows of the LM head (`gemv_gather_lm_head`).
+- Each prompt is one full read (`Model::decision_read`): the dense batched prefill,
+  whose attention is bidirectional on an encoder, with the last layer run for the
+  last row only past its K and V ("Warm latency"). Then the final norm on that row
+  and a gather-GEMV of the label rows of the LM head (`gemv_gather_lm_head`).
 - No prefix is shared between prompts (`shared_tokens = 0`): every position sees
   the question, so the state's hidden states depend on it.
 
@@ -165,18 +166,114 @@ Results:
   physical batch size"), while Reflex answers them. With `-b 3072 -ub 3072 -c 6144`
   it answers both, within 2e-3 of Reflex. `-ub 4096` runs out of memory on the T4
   with flash attention off.
-- **Speed** (card request, warm disk, 5 alternating runs):
+- **Speed** (card request, warm disk, 10 interleaved runs, after the warm-latency work
+  below):
 
-  |                     | cold, process start to first answer (median) | warm, per request (median) |
-  |---------------------|------|------|
-  | Reflex              | 1.62 s | 221 ms |
-  | llama.cpp (stock)   | 3.05 s | 157 ms |
+  |                     | cold, process start to first answer (p50) | warm, per request (p50) | warm, 3-question request (p50) |
+  |---------------------|------|------|------|
+  | Reflex              | 1.60 s | 189 ms | 606 ms |
+  | llama.cpp (stock)   | 3.11 s | 160 ms | 447 ms |
 
-  Warm, Reflex is slower on this short prompt, a gap left for the throughput work
-  below.
+  Before it (PR #75): 1.63 s, 227 ms and 703 ms in the same runs. Warm, stock llama.cpp
+  is still faster, because it runs the matmuls on 8-bit activations ("Warm latency").
 
 The request set, scripts, the `LLAMA_NO_Q8` patch script and the raw responses are in
 `test-data/nemotron-decision-src.tar.gz`. Like the rest of `test-data`, it is local only.
+
+## Warm latency (2026-12-26)
+
+A Runpod Hub queue worker serves many warm requests, so the warm time is the one users
+see. All numbers are from the T4 (AWS g4dn.xlarge, sm_75 cubin), with the Q4_K_M file
+and llama.cpp `441c2309`.
+
+**Where the time goes.** The card request is one 139-token read. Before this work:
+- The sidecar costs nothing measurable. Through HTTP it took 222.5 ms; driving
+  `reflex stdio` directly took 228.6 ms (n=10 each).
+- The read is GPU-bound. `REFLEX_PREFILL_PROFILE=1` shows 8.7 ms of host enqueue
+  against ~230 ms of GPU time, 73% of it in the FFN.
+- Kernel time per read (nsys):
+
+  | | ms |
+  |---|---|
+  | Q4_K tensor-core matmuls (`gemm_q4k_mma_m4`) | 160 |
+  | Q6_K tensor-core matmuls | 31.5 |
+  | bidirectional tiled attention | 10.2 |
+  | f16 activation casts | 7.2 |
+  | RMSNorm | 5.3 |
+  | SwiGLU, RoPE, residual adds | 6.0 |
+
+  Each matmul ran at 10-11 TFLOPS: f16 tensor cores, f32 accumulation.
+- Stock llama.cpp spends ~131 ms per read in `mul_mat_q`. That kernel quantizes the
+  activations to 8 bits (`q8_1`) and runs int8 tensor cores, which on Turing have
+  twice the f16 peak. Its flash attention takes 2.9 ms. Like any llama.cpp graph, it
+  computes the last layer for the output row only.
+
+**What llama.cpp's warm time is made of** (warm p50, n=10; Reflex at the time: 228 ms
+and 707 ms):
+
+| llama.cpp `llama-server` | card request (1 question) | `smoke0` (3 questions) |
+|---|---|---|
+| stock (`q8_1` activations, flash attention on) | 162 ms | 448 ms |
+| `-fa off` | 170 ms | 490 ms |
+| `LLAMA_NO_Q8=1` (f16 activations through cuBLAS) | 210 ms | 440 ms |
+| matched (f32 cuBLAS, f32 KV cache, `-fa off`, `-np 1`, `-ub 3072`) | 515 ms | 1559 ms |
+
+So the stock lead on one question comes from the 8-bit activations. With f16
+activations, the class Reflex computes in, llama.cpp takes 210 ms. In the 3-question
+column, llama.cpp's 4 default slots read the three questions in one ubatch, which pays
+off for cuBLAS, whose per-call weight dequantization is fixed. Reflex's tensor-core
+kernel costs about the same per row at any row count, so batching a request's questions
+into one pass would save little more than tile padding. Past 384 rows (Q4_K) or 256
+(Q6_K), the T4 switches to dequantize-to-scratch, which is slower here (387 ms for the
+card request with `REFLEX_QUANT_MMA=0`). It was not done.
+
+**Changes.** Three changes; the first two leave every bit unchanged:
+1. **The last row block runs only the m16 tiles it needs** (`gemm_q_mma_entry` in
+   `gemm_q_mma.cu`). 139 rows are three 64-row blocks, and the third used to do four
+   tiles of MMAs for 11 rows. Each block now picks the instantiation with just enough
+   tiles, once, before the k loop. Card request: 225 → 208 ms.
+2. **Two blocks per SM on sm_75.** The narrow kernel staged a whole 256-column
+   super-block of activations, so a Q4_K block took 43 KB of shared memory and a T4 SM
+   (64 KB) ran one block of four warps. The dequantization and the MMAs then barely
+   overlapped. Below sm_80 it now stages the activations in two halves of 128 columns:
+   26.6 KB, two blocks per SM, the same k order. 201 → 189 ms. Q6_K, at 32.8 KB, still
+   runs one block per SM.
+3. **Readout pruning** (`Model::decision_read`). Only the mask row's output is read,
+   so the last layer computes K and V for every row, but its query, attention, output
+   projection and FFN for the last row alone. The 1-row matmuls take the GEMV path, so
+   the logits move by summation order: ~1e-3 absolute (13.40237 → 13.40200 on the card
+   request). 208 → 204 ms.
+
+Tried and dropped:
+- A per-tile branch inside the k loop instead of change 1: 20% slower.
+- Forcing 48-row tiles: faster at 139 rows, slower at 150-160, where it adds a fourth
+  row block. Every row block dequantizes the weights again.
+- 32-row tiles (two blocks per SM, more row blocks): slower.
+- Quarter-super-block stages, which would fit two Q6_K or three Q4_K blocks per SM: no
+  faster.
+
+**Checks.**
+- The 21 requests give the same token counts, choices and statuses as before. Against
+  PR #75's Reflex, probabilities moved by at most 5.8e-5.
+- Against matched llama.cpp the worst difference is unchanged: 3.35e-3, on the
+  rich-state near-tie.
+- The causal and bidirectional attention cubins are byte-identical; only
+  `gemm_q_mma.cubin` changed.
+- The `quant_mma` GPU tests pass: bit-exact against the scratch path's dequantization,
+  rows independent of the batch, wide tile equal to narrow.
+- `encoder_decision_read_matches_full_read_last_row` checks the pruned read against the
+  full one on the embedding fixture: f32 weights within 1e-5 relative L2, f16 within
+  2e-3.
+
+**What's left.**
+- Matching stock llama.cpp on one question would need 8-bit activations. That changes
+  the numerics this model is checked against: stock and matched llama.cpp differ by
+  6.8e-3 on the rich-state request.
+- Attention is 10 ms of a read against llama.cpp's 2.9 ms. On long states it dominates:
+  at 3035 tokens it takes 3.1 s of Reflex's 5.1 s read, while llama.cpp's whole read is
+  2.97 s (`-ub 3072`). A tensor-core bidirectional prefill attention is the next lever
+  there.
+- One cast per matmul: Q, K and V share an input, and so do gate and up (~2 ms).
 
 ## Not done
 
