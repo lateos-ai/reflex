@@ -372,7 +372,7 @@ GPU time of one hop, in ms (hops 3-8 agree within 0.1 ms):
 | part | f32 cache | f16 cache |
 |---|---:|---:|
 | copy of the pinned prefix into the hop's cache (56 copies, 368 / 184 MB) | 3.31 | 1.79 |
-| zeroing the hop's new cache (`alloc_kv`, 56 memsets of 6.9 / 3.4 MB) | 1.76 | 0.90 |
+| zeroing the hop's new cache (56 whole-buffer memsets of 6.9 / 3.4 MB; fixed below) | 1.76 | 0.90 |
 | K/V to f16 for the tensor-core kernel (all 1,648 positions, every layer) | 2.35 | 0.07 |
 | attention (`attention_mma_causal_d128`, 28 × ~115 µs) | 3.23 | 3.19 |
 | layer matmuls (Q4_K/Q6_K MMA, split-K reduce, activation casts) | 5.26 | 5.27 |
@@ -414,11 +414,8 @@ Decisions:
   conversion of the whole cached prefix on every hop. Keeping the pinned prefix's f16
   copy, made once at pin time, would leave only the new rows to convert. The f16 cache
   already avoids the conversion.
-- **Zero only the rows the copy doesn't fill** (cheap). Each hop zeroes its whole new
-  cache and then copies the prefix over the first 1,605 rows. Zeroing only from the
-  prefix's end on saves ~1.7 ms (f32) or ~0.9 ms (f16). Keep the rows past the hop
-  zeroed unless every attention kernel is shown never to read them: a masked key still
-  multiplies V, and 0 × NaN is NaN.
+- **Zero only the rows the copy doesn't fill** (cheap): **done**, see below. Each hop
+  zeroed its whole new cache and then copied the prefix over the first 1,605 rows.
 - **Skip the per-hop copy** (medium). Rows below the slot's `seq_len` are never
   written. If the slot were allocated with headroom, a hop could write its rows after
   them in place instead of copying the slot (3.3 / 1.8 ms). When the headroom is too
@@ -430,6 +427,54 @@ Decisions:
 Estimate: with the f16 cache, the zeroing fix, the skipped copy and the key split
 would bring the first token from 14.4 ms to about 9.7 ms. llama-server's cached first
 token on the earlier ~1,490-token relay was 12.3 ms.
+
+#### Zeroing only the tail (Tesla T4, 2026-12-27)
+
+A resumed request's cache (pinned slot or cache file) is now allocated without
+zeroing, and only the elements after the prefix are zeroed
+(`Model::alloc_kv_zero_from`). Both prefix paths write every element of
+`[0, start_pos)` or return an error, which drops the buffer:
+- the slot's device copy copies exactly that many elements;
+- every file upload job is checked to that exact length and written in full.
+
+This holds for f32 and f16 caches and for every caller that takes a prefix source:
+- dense, MoE and Kolibri-1 (`alloc_dense_kv_caches`);
+- Qwen3.5's attention layers (`alloc_hybrid_states`), whose GatedDeltaNet state is
+  overwritten whole and so isn't zeroed at all when resuming;
+- MLA (`alloc_mla_kv_caches`).
+
+Fresh prompts still zero the whole cache.
+
+The rows after the prefix stay zeroed. Every attention kernel bounds its reads at the
+current length: online and decode loop to it, tiled and the tensor-core kernels load
+only `pos < kv_len` and stage zeros past it, and legacy and MLA loop `pos < seq_len`.
+So the kernels never read the headroom. Other whole-buffer readers weren't audited, and
+the tail is only ~75 of the hop's 1,680 rows, so it's kept zeroed.
+
+Measured on the same hop (Qwen3-0.6B Q4_K_M, 1,604-token pinned prefix, 20 hops after
+3 warm-up hops, 3 alternating rounds per side, sm_75 cubin, base fe9cb39):
+
+| first token p50 (n=60) | before | after | saved |
+|---|---:|---:|---:|
+| f32 cache | 19.98 ms | 18.44 ms | 1.54 ms |
+| f16 cache | 15.16 ms | 14.44 ms | 0.72 ms |
+
+- **Matches the profile.** The saving is what the profile predicted for the zeroing it
+  removes (1.76 / 0.90 ms of memsets, ~95% of them over prefix rows). The three rounds
+  agree within 0.07 ms.
+- **The rest is unchanged.**
+  - The prefix copy is still 3.21 / 1.78 ms.
+  - The nightly relay bench's short prefix has the same first token: pinned 9.67 vs
+    9.66 ms, candidates 9.64 vs 9.65 ms, constrained 8.18 vs 8.18 ms.
+  - Cold start: `scripts/prove_it.sh` 339.5 vs 339.1 ms.
+- **Greedy ids are identical:**
+  - the 24 recorded relay requests replayed into both builds, 737 ids with each cache
+    type;
+  - every GPU nightly test's output;
+  - the kernel images are byte-identical.
+
+Still open: skipping the per-hop slot copy through slot headroom (3.3 / 1.8 ms) and the
+key split above.
 
 ## JSON Schema constrained decoding (phase C)
 

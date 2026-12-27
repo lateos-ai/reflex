@@ -263,6 +263,50 @@ fn mla_fixture_f16_kv_cache_accuracy() {
     check_pinned_and_files(&model, "mla fixture");
 }
 
+/// `alloc_kv_zero_from` zeroes `filled..len` in both cache types, whatever the
+/// memory held before (all-ones bytes, NaN in both types, freed just before so the
+/// pool likely hands the same memory back), and `filled == 0` zeroes everything.
+/// The prefix rows themselves are covered end to end: a resumed request's greedy
+/// ids (`check_pinned_and_files`, the relay tests).
+#[test]
+#[ignore]
+fn alloc_kv_zero_from_zeroes_the_tail() {
+    let model = load_f32(&test_gguf("REFLEX_TEST_GGUF"));
+    let len = 3 * 4096 + 17;
+    for dtype in [KvDtype::F32, KvDtype::F16] {
+        model.set_kv_cache_dtype(dtype);
+        for filled in [0, 1, 4096, len - 1, len] {
+            let junk = model
+                .device
+                .htod_copy(vec![0xFFu8; len * dtype.size()])
+                .unwrap();
+            model.device.synchronize().unwrap();
+            drop(junk);
+            let buf = model.alloc_kv_zero_from(len, filled, "test").unwrap();
+            assert_eq!(buf.len(), len);
+            assert_eq!(buf.dtype(), dtype);
+            let tail_nonzero = match &buf {
+                KvBuf::F32(s) => model.device.dtoh_sync_copy(s).unwrap()[filled..]
+                    .iter()
+                    .filter(|x| x.to_bits() != 0)
+                    .count(),
+                KvBuf::F16(s) => model.device.dtoh_sync_copy(s).unwrap()[filled..]
+                    .iter()
+                    .filter(|x| x.to_bits() != 0)
+                    .count(),
+            };
+            assert_eq!(
+                tail_nonzero,
+                0,
+                "{}: filled {filled}: nonzero tail elements",
+                dtype.as_str()
+            );
+        }
+        assert!(model.alloc_kv_zero_from(len, len + 1, "test").is_err());
+    }
+    model.set_kv_cache_dtype(KvDtype::F32);
+}
+
 /// Gemma 4 and Granite 4.0-H have no f16 cache path: the setting is refused.
 #[test]
 #[ignore]

@@ -200,13 +200,44 @@ impl Model {
         }
     }
 
-    /// A zeroed K/V cache buffer of `len` elements in the model's cache type.
-    pub(super) fn alloc_kv(&self, len: usize, what: &str) -> Result<KvBuf, ReflexError> {
-        match self.kv_dtype.get() {
-            KvDtype::F32 => self.device.alloc_zeros::<f32>(len).map(KvBuf::F32),
-            KvDtype::F16 => self.device.alloc_zeros::<half::f16>(len).map(KvBuf::F16),
+    /// A K/V cache buffer of `len` elements in the model's cache type with only
+    /// elements `filled..len` zeroed: for a cache whose first `filled` elements a
+    /// prefix copy (pinned slot or cache file) overwrites before anything reads
+    /// them. The rows after the prefix stay zeroed. Zeroing the whole cache and then
+    /// copying a 1,605-position prefix over it was ~1.7 ms of a ~19 ms resumed relay
+    /// hop on a T4 (docs/design/agent-relay.md). `filled == 0` zeroes the whole
+    /// buffer (a fresh prompt).
+    ///
+    /// The caller must write all of `0..filled` before any read, or drop the buffer
+    /// (as every caller does when its copy returns an error).
+    pub(super) fn alloc_kv_zero_from(
+        &self,
+        len: usize,
+        filled: usize,
+        what: &str,
+    ) -> Result<KvBuf, ReflexError> {
+        if filled > len {
+            return Err(crate::reflex_err!(
+                Other,
+                "internal: {what}: {filled} prefix values in a cache of {len}"
+            ));
         }
-        .map_err(|e| crate::gpu_err!(e, "alloc {what}: {e}"))
+        let err = |e| crate::gpu_err!(e, "alloc {what}: {e}");
+        // SAFETY: f32 and f16 have no invalid bit patterns; `filled..len` is zeroed
+        // here and the caller writes `0..filled` before anything reads it.
+        let mut buf = match self.kv_dtype.get() {
+            KvDtype::F32 => unsafe { self.device.alloc::<f32>(len) }.map(KvBuf::F32),
+            KvDtype::F16 => unsafe { self.device.alloc::<half::f16>(len) }.map(KvBuf::F16),
+        }
+        .map_err(err)?;
+        if filled < len {
+            match &mut buf {
+                KvBuf::F32(s) => self.device.memset_zeros(&mut s.slice_mut(filled..)),
+                KvBuf::F16(s) => self.device.memset_zeros(&mut s.slice_mut(filled..)),
+            }
+            .map_err(err)?;
+        }
+        Ok(buf)
     }
 
     /// Writes the `n` f32 values at device address `src` into `dst` from element

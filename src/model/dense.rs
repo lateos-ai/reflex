@@ -1837,14 +1837,18 @@ impl Model {
 
         let kv_stride = self.cfg.num_kv_heads * self.cfg.head_dim;
         let total_len = start_pos + rows + extra_headroom;
+        // Both prefix paths below write all of `0..imported_len` (`kv_copy_prefix`
+        // copies exactly that many; `check_state_len` makes every upload job that
+        // long) or return an error, so only the rest is zeroed. Fresh prompts
+        // (`start_pos == 0`) zero the whole cache.
+        let imported_len = start_pos * kv_stride;
         let mut k_caches: Vec<KvBuf> = (0..self.layers.len())
-            .map(|_| self.alloc_kv(total_len * kv_stride, "k_cache"))
+            .map(|_| self.alloc_kv_zero_from(total_len * kv_stride, imported_len, "k_cache"))
             .collect::<Result<_, _>>()?;
         let mut v_caches: Vec<KvBuf> = (0..self.layers.len())
-            .map(|_| self.alloc_kv(total_len * kv_stride, "v_cache"))
+            .map(|_| self.alloc_kv_zero_from(total_len * kv_stride, imported_len, "v_cache"))
             .collect::<Result<_, _>>()?;
 
-        let imported_len = start_pos * kv_stride;
         match imported {
             None => {}
             Some(PrefixSource::Host { cache, copy_ms }) => {
