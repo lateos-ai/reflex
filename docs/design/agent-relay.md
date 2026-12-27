@@ -347,6 +347,90 @@ What this shows:
   - **Short stdio hop:** 231.3 → 215.7 ms.
   - **Texts:** every chain gave master's 30 texts, and the f16 cache the same 30 as f32.
 
+### Where a resumed hop's first token goes (Tesla T4, 2026-12-27)
+
+This is a profile of the long pinned hop after the causal tensor-core kernel
+([causal-mma-attention.md](causal-mma-attention.md)).
+
+**Setup.**
+- Model: Qwen3-0.6B Q4_K_M with a 1,604-token pinned system prompt (1,605 positions
+  with BOS). Each hop adds 43-44 rows and generates 32 tokens.
+- Build: master 2bff6a1, sm_75 cubin.
+
+**The three measurements.**
+- `agent_relay_bench.py stdio --pin-prefix`, 20 hops after 3 warm-up hops. First token
+  p50 is 19.75 ms with the f32 cache and 14.97 ms with the f16 cache, in line with the
+  20.1 / 15.3 ms of the tensor-core runs.
+- `REFLEX_PREFILL_PROFILE=1` over the layer loop.
+- `nsys --trace=cuda` over 8 hops. nsys sends the target's stdout to its own log, so the
+  bench can't drive the engine under it. Instead the bench's request lines were recorded
+  and replayed into `reflex stdio`, one every 0.5 s. Tracing moved the first token by
+  under 1% (19.65 ms).
+
+GPU time of one hop, in ms (hops 3-8 agree within 0.1 ms):
+
+| part | f32 cache | f16 cache |
+|---|---:|---:|
+| copy of the pinned prefix into the hop's cache (56 copies, 368 / 184 MB) | 3.31 | 1.79 |
+| zeroing the hop's new cache (`alloc_kv`, 56 memsets of 6.9 / 3.4 MB) | 1.76 | 0.90 |
+| K/V to f16 for the tensor-core kernel (all 1,648 positions, every layer) | 2.35 | 0.07 |
+| attention (`attention_mma_causal_d128`, 28 × ~115 µs) | 3.23 | 3.19 |
+| layer matmuls (Q4_K/Q6_K MMA, split-K reduce, activation casts) | 5.26 | 5.27 |
+| LM head (last row only, `gemv_q6k_r1`) | 0.81 | 0.81 |
+| norms, RoPE, adds, SwiGLU, embedding upload, logits download | 1.30 | 1.30 |
+| GPU idle between operations | 1.08 | 1.03 |
+| **window: first CUDA call to logits on the host** | **19.15** | **14.41** |
+
+The f16 row for "K/V to f16" is the rounding store of the new rows, since the cache is
+already f16. Before its first CUDA call, the hop spends ~0.5 ms on the host (parse,
+tokenize, embedding gather).
+
+What it shows:
+
+- **The hop is GPU-bound, not launch-bound.**
+  - The host enqueues all 814 launches by 11.5 ms (f32) or 8.6 ms (f16), then waits in
+    the logits download.
+  - The GPU sits idle for ~1.1 ms of the window in total, about 1 µs per gap.
+  - The prefill profile agrees: over the layer loop, host enqueue takes 3.8 ms against
+    13.7 ms of GPU time.
+  - So fewer launches or CUDA graphs could save about 1 ms at most.
+- **Allocation costs nothing.** Each hop makes ~790 stream-ordered allocations and ~730
+  frees, ~0.9 µs of host time each, all hidden behind the GPU. The cost is the f32 → f16
+  conversion kernel, not the scratch buffer it writes.
+- **Moving the prefix costs more than attention.** The copy, the zeroing and the f16
+  conversion add up to 7.4 ms of the f32 hop and 2.8 ms of the f16 hop.
+- **Attention fills only 16 of the T4's 40 SMs.** 43 rows × a GQA group of 2 are 86
+  query slots per KV head, so the kernel runs two 64-slot blocks for each of the 8 KV
+  heads, and each block walks all ~1,650 keys.
+- **The matmuls are under-filled too.** Each launches 16-48 blocks of 128 threads at
+  this row count. Fixing that is kernel work, not a cheap change.
+
+Decisions:
+
+- **Split along keys: go.** Attention is the largest single kernel. Splitting the keys
+  2-4 ways should fill the SMs, bringing 3.2 ms toward ~1.3 ms and saving ~2 ms with
+  either cache type.
+- **Reused f16 scratch: no-go as stated.** The allocation is free. The 2.35 ms is the
+  conversion of the whole cached prefix on every hop. Keeping the pinned prefix's f16
+  copy, made once at pin time, would leave only the new rows to convert. The f16 cache
+  already avoids the conversion.
+- **Zero only the rows the copy doesn't fill** (cheap). Each hop zeroes its whole new
+  cache and then copies the prefix over the first 1,605 rows. Zeroing only from the
+  prefix's end on saves ~1.7 ms (f32) or ~0.9 ms (f16). Keep the rows past the hop
+  zeroed unless every attention kernel is shown never to read them: a masked key still
+  multiplies V, and 0 × NaN is NaN.
+- **Skip the per-hop copy** (medium). Rows below the slot's `seq_len` are never
+  written. If the slot were allocated with headroom, a hop could write its rows after
+  them in place instead of copying the slot (3.3 / 1.8 ms). When the headroom is too
+  small it would fall back to the copy. Recurrent state (the Qwen3.5 hybrid) would still
+  be copied whole.
+- **Launch-overhead work: no-go**, since it is ~1 ms at most. **Matmul tuning: later**, as
+  kernel work rather than a quick fix.
+
+Estimate: with the f16 cache, the zeroing fix, the skipped copy and the key split
+would bring the first token from 14.4 ms to about 9.7 ms. llama-server's cached first
+token on the earlier ~1,490-token relay was 12.3 ms.
+
 ## JSON Schema constrained decoding (phase C)
 
 A handoff payload or a tool call that doesn't parse costs the orchestrator a retry,
