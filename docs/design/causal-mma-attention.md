@@ -254,7 +254,8 @@ and the same `InvalidInput` error. `REFLEX_ATTN_TILED=0` stays the stronger swit
 4.0-H and MLA (they call `attention_online` directly), legacy attention
 (`REFLEX_ATTN_KERNEL=legacy`), decode (`attention_decode`), and encoders (#78's
 kernel). Gemma 4 and Granite are follow-ups that only need a dispatch point. MLA needs
-mismatched Q/K vs V dims.
+mismatched Q/K vs V dims. (Granite got its dispatch point on 2026-12-26, through
+`attention_prefill_causal`: docs/design/mamba2-hybrid.md, "Prefill attention".)
 
 **Host side.** A `CausalMmaKernels { enabled, modules: [OnceLock<Vec<AotKernel>>; 2],
 cc }` mirrors `MmaAttnKernels`, with one `OnceLock` per head-dim module, plus
@@ -583,7 +584,8 @@ hops of 32 tokens, 3 rounds per side alternating, p50):
 
 ## Not in scope
 
-- d256 and d512 (above), Gemma 4 and Granite dispatch, and MLA.
+- d256 and d512 (above), Gemma 4 and Granite dispatch, and MLA. (Granite was done
+  later, on 2026-12-26.)
 - A split along keys, unless the resumed measurement calls for it.
 - `cp.async` double-buffering on sm_80+. Ampere can't be measured here.
 - A persistent f16 shadow of an f32 cache. That would be a second KV cache: twice the

@@ -275,9 +275,12 @@ the shape this needs. Each piece:
   - **SSM mixer.** The in/out projections are one GEMM over all prompt rows. The
     recurrence runs sequentially over the rows inside one launch per kernel, so there is
     no per-row host loop and no `extract_row`/`write_row`.
-  - **Attention mixer.** It calls `attention_online` directly with `attention.scale`,
-    as Gemma 4 does with its scale of 1.0. `REFLEX_ATTN_KERNEL=legacy` is rejected,
-    because the legacy kernels fix the scale.
+  - **Attention mixer.** Prefill calls `Model::attention_prefill_causal` with a full
+    `OnlineAttnShape` carrying `attention.scale`, so it takes the tensor-core and
+    tiled kernels under the same rules as the dense path. Decode calls
+    `attention_online`. `REFLEX_ATTN_KERNEL=legacy` is rejected, because the legacy
+    kernels fix the scale. Until 2026-12-26 prefill also called `attention_online`
+    directly ("Prefill attention" below).
   - **Scales.** The residual scale goes through `scaled_add_kernel` (`h + m·s`, with
     the product rounded on its own). The embedding and logit scales are f32 multiplies
     on the host.
@@ -480,6 +483,70 @@ slower than llama.cpp: 222 vs 394 tok/s on the 350M, f16. Each step pays a
 host-to-device embedding upload and the logits copy, and llama.cpp runs Q8_0 matmuls
 under CUDA graphs. Throughput isn't this engine's target, so this is recorded rather
 than chased here.
+
+## Prefill attention: tensor cores and tiled (2026-12-26)
+
+Granite's attention mixer called `attention_online` for every row count, so its
+prefills never got the tiled or tensor-core kernels. On an A40, attention was 56% of a
+1B 8K prefill (docs/design/tiled-prefill-attention.md, Phase A). The shapes (350M: d64,
+12 q / 4 kv; 1B: d128, 12 q / 4 kv) were already covered by both kernels, with GQA
+group 3 using padded slots. The missing piece was the scale. `attention_prefill` sets
+`scale = 1/sqrt(head_dim)`, and Granite needs its muP `attention.scale` (1/64 on the
+350M, 1/128 on the 1B).
+
+**Change.**
+- `attention_prefill`'s causal dispatch (tensor cores, then tiled, then online) moved
+  into `attention_prefill_causal`, which takes a full `OnlineAttnShape`. All three
+  kernels read `shape.scale`. `attention_prefill` builds the same shape as before, so
+  every existing caller is unchanged, and no kernel source changed.
+- `granite_attn_mixer` calls it for `rows > 1`. Decode stays on `attention_online`.
+- Tensor cores need f16 weights. With `--weights f32`, Granite takes the tiled kernel
+  from 64 rows. The modules load lazily, as before, so short prompts, `system1` and
+  cold start load none.
+- `reflex doctor`'s `attention_path` now reports the Granite path by head dim.
+
+**Results** (Tesla T4, sm_75 cubin, Granite 4.0-H 1B and 350M Q8_0). Raw output:
+`test-data/granite-attn-t4-results.tar.gz`.
+- **Cubins.** All 37 sm_75 cubins are byte-identical between base and branch.
+- **Fixture.** Its head dim is 32, which no tiled or tensor-core kernel covers, so it
+  always takes the online kernel. All 7 fixture tests pass (llama.cpp greedy and
+  first logits, batched vs sequential, f16 picks, both system1 tests, the rejections)
+  plus the 6 IPC fixture tests and the 2 Mamba-2 kernel tests.
+- **Real models.** `granite_real_model_batched_prefill_matches_sequential` passes on
+  the 1B and the 350M. So does the new
+  `granite_real_model_long_prompt_attention_kernels_agree`, which compares first-token
+  logits and 8 greedy ids on README text:
+
+  | Model | Prompt | tiled vs online, f32 weights (rel L2) | tensor cores vs tiled, f16 weights (rel L2) | ids |
+  |---|---|---|---|---|
+  | 1B | 113 tokens | 5.5e-7 | 3.4e-4 | equal |
+  | 1B | 2,673 tokens | 2.9e-7 | 1.2e-4 | equal |
+  | 350M | 113 tokens | 1.1e-6 | 2.6e-4 | equal |
+  | 350M | 2,673 tokens | 2.9e-7 | 4.4e-4 | equal |
+
+- **Greedy ids, base vs branch.** 20 tokens per prompt, identical on 40 of 40 runs
+  (1B and 350M, f32 and f16 weights). The prompts were the 7 llama.cpp comparison
+  prompts (including "long") and design-doc text of 534, 2,083 and 9,041 tokens. Base
+  matched llama.cpp with f32 activations on the comparison prompts ("Results" above),
+  so the branch does too.
+- **1B prefill, `REFLEX_PREFILL_PROFILE=1`** (GPU total; the attention phase and its
+  share):
+
+  | Weights | Tokens | Base | Branch | Attention, base | Attention, branch |
+  |---|---|---|---|---|---|
+  | f16 | 534 | 243 ms | 227 ms | 16.1 ms (6.6%) | 0.5 ms (0.2%) |
+  | f16 | 2,083 | 1.06 s | 0.85 s | 226 ms (21.3%) | 2.7 ms (0.3%) |
+  | f16 | 9,041 | 9.45 s | 3.86 s | 5.70 s (60.4%) | 37 ms (1.0%) |
+  | f32 | 534 | 544 ms | 534 ms | 21.1 ms (3.9%) | 3.3 ms (0.6%) |
+  | f32 | 2,083 | 2.26 s | 2.05 s | 276 ms (12.2%) | 35 ms (1.7%) |
+  | f32 | 9,041 | 13.9 s | 8.64 s | 5.76 s (41.4%) | 523 ms (6.1%) |
+
+  Without the profiler (`prompt_eval_ms`, median of 3), f16: 358 → 342 ms, 1.18 →
+  0.97 s, 9.61 → 3.99 s. The Mamba-2 mixers (3.07 s of the f16 9K prefill) are now
+  almost the whole prefill.
+- **Cold start.** Short-prompt `generate` on the 1B, p50 of 5: 686.5 ms base, 680.2 ms
+  branch. `system1` on the 1B: 572.5 vs 575.3 ms. `scripts/prove_it.sh` (Qwen3-0.6B):
+  337.4 vs 335.1 ms. All within noise.
 
 ## Rejected variants
 
