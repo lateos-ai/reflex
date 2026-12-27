@@ -138,11 +138,10 @@ pub fn inspect(file: &GgufFile) -> Result<Report, ReflexError> {
         }
         "granitehybrid" => {
             kind = "granitehybrid";
-            parse_granite_hybrid_config(file)?;
-            head_dim = 0;
+            head_dim = parse_granite_hybrid_config(file)?.head_dim;
             notes.push(
-                "Granite 4.0-H Mamba-2 hybrid calls attention_online directly; no tiled \
-                 prefill/decode kernel"
+                "Granite 4.0-H Mamba-2 hybrid: prefill attention passes its own \
+                 attention.scale to the tensor-core/tiled kernels; decode uses the online kernel"
                     .to_string(),
             );
         }
@@ -210,7 +209,12 @@ fn attention_path(kind: &str, head_dim: usize) -> String {
     match kind {
         "mla" => "mla_attention (compressed KV)".to_string(),
         "gemma4" => "tiled prefill (d256/d512) + online decode".to_string(),
-        "granitehybrid" => "online decode (architecture-specific)".to_string(),
+        "granitehybrid" => match head_dim {
+            64 | 128 => format!(
+                "tensor-core prefill with f16 weights on sm_75+, else tiled prefill (d{head_dim}) + online decode (online prefill below 64 rows)"
+            ),
+            d => format!("online prefill and decode (head dim {d} has no tiled kernel)"),
+        },
         _ => match head_dim {
             64 | 128 => format!(
                 "tensor-core prefill with f16 weights on sm_75+, else tiled prefill (d{head_dim}) + fused decode (online fallback below 64 rows)"
