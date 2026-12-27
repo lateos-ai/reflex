@@ -2023,10 +2023,22 @@ impl Model {
         )?;
         let attn_stride = h.attn_cfg.num_kv_heads * h.attn_cfg.head_dim;
         let attn_kv_cache_len = (start_pos + rows + extra_headroom) * attn_stride;
+        // Both prefix paths below write all of `0..imported_len` of every attention
+        // cache and the whole of every GatedDeltaNet state (an upload checked to
+        // its exact length, or a same-length device copy), or return an error. So
+        // a resumed prompt zeroes only the attention caches' tails and leaves the
+        // GatedDeltaNet state unzeroed; a fresh prompt zeroes everything.
+        let imported_len = start_pos * attn_stride;
+        let resumed = imported.is_some();
         let alloc = |len: usize, what: &str| {
-            self.device
-                .alloc_zeros::<f32>(len)
-                .map_err(|e| crate::gpu_err!(e, "alloc {what}: {e}"))
+            if resumed {
+                // SAFETY: f32 has no invalid bit patterns, and the copy below
+                // overwrites all `len` elements before anything reads them.
+                unsafe { self.device.alloc::<f32>(len) }
+            } else {
+                self.device.alloc_zeros::<f32>(len)
+            }
+            .map_err(|e| crate::gpu_err!(e, "alloc {what}: {e}"))
         };
         let mut states = h
             .layers
@@ -2034,8 +2046,16 @@ impl Model {
             .map(|l| -> Result<HybridLayerState, ReflexError> {
                 Ok(match l {
                     HybridLayerWeights::GatedAttention(_) => HybridLayerState::Attn {
-                        k_cache: self.alloc_kv(attn_kv_cache_len, "k_cache")?,
-                        v_cache: self.alloc_kv(attn_kv_cache_len, "v_cache")?,
+                        k_cache: self.alloc_kv_zero_from(
+                            attn_kv_cache_len,
+                            imported_len,
+                            "k_cache",
+                        )?,
+                        v_cache: self.alloc_kv_zero_from(
+                            attn_kv_cache_len,
+                            imported_len,
+                            "v_cache",
+                        )?,
                     },
                     HybridLayerWeights::GatedDeltaNet(_) => HybridLayerState::Gdn {
                         conv_state: alloc(h.gdn_cfg.conv_state_len(), "conv_state")?,
@@ -2045,7 +2065,6 @@ impl Model {
             })
             .collect::<Result<Vec<_>, ReflexError>>()?;
 
-        let imported_len = start_pos * attn_stride;
         match imported {
             None => {}
             Some(PrefixSource::Host { cache, copy_ms }) => {

@@ -1301,11 +1301,13 @@ impl Model {
         )?;
         let qk_dim = m.cfg.kv_lora_rank + m.cfg.qk_rope_head_dim;
         let total_len = start_pos + rows + extra_headroom;
+        // Both prefix paths below write all of `0..imported_len` or return an
+        // error (see `Self::alloc_dense_kv_caches`), so only the rest is zeroed.
+        let imported_len = start_pos * qk_dim;
         let mut kv_caches: Vec<KvBuf> = (0..m.layers.len())
-            .map(|_| self.alloc_kv(total_len * qk_dim, "mla kv_cache"))
+            .map(|_| self.alloc_kv_zero_from(total_len * qk_dim, imported_len, "mla kv_cache"))
             .collect::<Result<_, _>>()?;
 
-        let imported_len = start_pos * qk_dim;
         match imported {
             None => {}
             Some(PrefixSource::Host { cache, copy_ms }) => {
