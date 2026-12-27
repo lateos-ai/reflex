@@ -5,6 +5,20 @@ What has been built, in order. Measurements live in
 
 ## Unreleased
 
+- **Granite 4.0-H prefill attention on tensor cores and the tiled kernel.** Granite
+  called `attention_online` for every prefill. It now goes through
+  `attention_prefill_causal`, the causal half of `attention_prefill`, split out so a
+  caller can pass its own scale (Granite's muP `attention.scale`, not 1/sqrt(d)).
+  Decode is unchanged. On a T4, Granite 4.0-H 1B with f16 weights:
+  - prefill of 2,083 tokens: 1.06 s → 0.85 s;
+  - prefill of 9,041 tokens: 9.45 s → 3.86 s, with attention down from 60% to 1% of it.
+
+  Greedy ids are identical to before on 40 of 40 runs (1B and 350M, f32 and f16
+  weights, up to 9K tokens). The sm_75 cubins are byte-identical, and cold start is
+  unchanged. `reflex doctor`'s `attention_path` reports the new path. Design and
+  numbers: [docs/design/mamba2-hybrid.md](docs/design/mamba2-hybrid.md), "Prefill
+  attention".
+
 - **Release builds now include sm_80 (A100).** The release workflow adds an `sm80`
   single-arch tarball, and its fatbin list is now `sm_75,sm_80,sm_86,sm_89,sm_90`,
   the same as the Dockerfile default. Before this change, the release fatbin carried

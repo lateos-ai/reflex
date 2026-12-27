@@ -57,7 +57,8 @@ Findings:
    block layout (M query vectors per block, whole groups only) can't pack at M = 64; it
    needs either an M that is a multiple of 3 or a padded group. Its attention also calls
    `attention_online` directly rather than `attention_prefill`, so it needs its own
-   dispatch point.
+   dispatch point. (Both are done: padded groups below, and the dispatch point on
+   2026-12-26, under "Not covered yet".)
 3. **Qwen3.5 is bound by its Gated DeltaNet loop, not attention.** The GDN layers run
    token by token (about 4.1 ms per prompt row across 18 layers, host-launch bound:
    host enqueue time ≈ wall time). Attention is 1.6% at 2K and 11% at 8K. Its d 256
@@ -124,8 +125,12 @@ build shows no spill. d512 doesn't spill anywhere.
 - **Gemma 4** keeps its eagerly loaded copy of the d256/d512 kernels and shares the
   launcher.
 - **`REFLEX_ATTN_TILED=0`** sends every prefill back to the online kernel, for A/B runs.
-- **Not covered yet:** Granite 4.0-H calls `attention_online` directly and still uses
-  it, and MLA needs its own shared-latent variant. Both are deferred.
+- **Not covered yet:** MLA needs its own shared-latent variant, which is deferred.
+  Granite 4.0-H was covered on 2026-12-26: its prefill calls
+  `attention_prefill_causal` with its own `attention.scale`, and decode stays on
+  `attention_online`. On a T4, the 1B's 9K-token prefill went from 9.45 to 3.86 s
+  (f16 weights), and attention's share from 60% to 1%. See
+  docs/design/mamba2-hybrid.md, "Prefill attention".
 
 **Correctness** (Tesla T4, sm_75 cubin):
 - `attention_tiled_small_dims_match_online_kernel` compares tiled against online on
