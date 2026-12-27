@@ -757,7 +757,7 @@ fn granite_real_model_long_prompt_attention_kernels_agree() {
         matches!(head_dim, 64 | 128),
         "expected a d64 or d128 Granite (350M, 1B, Micro), got {head_dim}"
     );
-    for prompt in &prompts {
+    for (i, prompt) in prompts.iter().enumerate() {
         let rows = f32m.granite_prompt_ids(prompt).expect("encode").len();
         assert!(
             rows >= ATTN_TILED_MIN_ROWS,
@@ -765,7 +765,10 @@ fn granite_real_model_long_prompt_attention_kernels_agree() {
         );
         f32m.attn_tiled.set_enabled(false);
         let (online_ids, online) = ids_and_first_logits(&f32m, prompt, 8);
-        assert!(!f32m.attn_tiled.loaded(head_dim), "online run loaded tiled");
+        if i == 0 {
+            // Later prompts find the module loaded by this one's tiled run.
+            assert!(!f32m.attn_tiled.loaded(head_dim), "online run loaded tiled");
+        }
         f32m.attn_tiled.set_enabled(true);
         let (tiled_ids, tiled) = ids_and_first_logits(&f32m, prompt, 8);
         assert!(
