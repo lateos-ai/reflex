@@ -12,6 +12,7 @@ one to open.
 | I want to... | Go to |
 |---|---|
 | A real HTTP endpoint I control, cold from zero | [Path 1 — Runpod load-balancing](#path-1--runpod-load-balancing-recommended) |
+| Auth, limits, caching and a daily GPU budget in front of that endpoint | [A Cloudflare Worker in front](#optional-a-cloudflare-worker-in-front) |
 | To find Reflex in Runpod's catalog and one-click it | [Path 2 — Runpod Hub](#path-2--runpod-hub-discovery-only) |
 | Scale to zero on AWS Spot | [AWS scale-to-zero](#aws-scale-to-zero) |
 | To run it on Modal | [Modal](#modal) |
@@ -101,6 +102,17 @@ token length (ideally one token each) and read the request fields and the
 "Choosing labels and prompts" notes in the
 [`sidecar/openai-adapter` README](../sidecar/openai-adapter/README.md#post-v1classify)
 before you pick labels.
+
+### Optional: a Cloudflare Worker in front
+
+The endpoint takes your Runpod API key as its bearer token, so don't hand it to
+callers. [`lateos-ai/reflex-cloudflare`](https://github.com/lateos-ai/reflex-cloudflare)
+has a Worker (`packages/edge-router`) that sits in front of this endpoint: it checks
+its own caller keys, caps request size, serves a repeated identical request from the
+edge cache without waking a GPU, and refuses requests once a daily GPU-second budget
+is spent. It forwards `/v1/classify` and `/v1/systemone` bytes unchanged. Keep
+`workersMax` low on the Runpod side anyway: the Worker's budget is an estimate from
+wall clock, and the endpoint's own limits are the hard cap.
 
 ## Path 2 — Runpod Hub (discovery only)
 

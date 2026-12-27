@@ -49,6 +49,10 @@ Runpod load-balancing first, then the Hub queue worker and AWS scale-to-zero. Th
 Reflex is built for is a single cold decision (`POST /v1/classify`), not warm chat.
 Pin a published image digest, not `:latest` (digests in
 [`docs/reference.md`](docs/reference.md#published-images)).
+To put auth, request caps, an exact-request cache and a daily GPU-second budget in
+front of that endpoint, deploy the Cloudflare Worker in
+<https://github.com/lateos-ai/reflex-cloudflare> (`packages/edge-router`); it forwards
+`/v1/classify` and `/v1/systemone` unchanged.
 
 ## Docker (any host with `nvidia-container-toolkit`)
 
