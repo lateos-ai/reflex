@@ -5,6 +5,13 @@ What has been built, in order. Measurements live in
 
 ## Unreleased
 
+- **Opt-in `timings` on the sidecar's `/v1/classify` and `/v1/systemone`.** With
+  `"timings": true` in the request, the response carries the engine's per-request
+  timings, the sidecar's own time, the engine's spawn-to-ready time and whether this
+  was the process's first (cold) request. A caller can then tell a serverless
+  platform's container start apart from Reflex's own time. Off by default; responses
+  without the flag are unchanged. See `sidecar/openai-adapter/README.md`.
+
 - **Granite 4.0-H prefill attention on tensor cores and the tiled kernel.** Granite
   called `attention_online` for every prefill. It now goes through
   `attention_prefill_causal`, the causal half of `attention_prefill`, split out so a

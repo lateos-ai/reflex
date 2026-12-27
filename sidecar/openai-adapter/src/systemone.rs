@@ -1388,6 +1388,9 @@ pub struct SystemOneResponse {
     pub model: String,
     pub answers: Ordered<Answer>,
     pub usage: Usage,
+    /// Only when the request set `"timings": true` (see `timings.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timings: Option<crate::timings::HttpTimings>,
 }
 
 /// Every variant of every question, in order: what goes to the engine.
@@ -1493,6 +1496,7 @@ impl DecisionModel {
                 input_tokens,
                 output_tokens: 0,
             },
+            timings: None,
         })
     }
 }

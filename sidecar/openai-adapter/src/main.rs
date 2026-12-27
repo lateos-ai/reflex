@@ -28,6 +28,7 @@ mod openai;
 mod reflex_client;
 mod stop_tokens;
 mod systemone;
+mod timings;
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, StatusCode};
@@ -845,6 +846,7 @@ async fn classify_handler(
     State(state): State<Arc<AppState>>,
     body: Result<Json<classify::ClassifyRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
+    let started = Instant::now();
     let Json(req) = match body {
         Ok(j) => j,
         Err(e) => return error_response(e.status(), e.body_text()),
@@ -888,10 +890,12 @@ async fn classify_handler(
             )
         }
     };
-    let mut rx = match state.client.request(line).await {
-        Ok(rx) => rx,
+    let (seq, mut rx) = match state.client.request_seq(line).await {
+        Ok(job) => job,
         Err(full) => return queue_full_response(full.max_in_flight),
     };
+    let want_timings = req.timings;
+    let client = state.client.clone();
     let id = state.next_classify_id();
     let model_label = req.model.unwrap_or_else(|| state.model_label.clone());
     let timeout = state.limits.request_timeout;
@@ -905,7 +909,7 @@ async fn classify_handler(
                 return engine_error_response(&err);
             }
             return match classify::build_response(&v, id, now_unix(), model_label) {
-                Ok(r) => {
+                Ok(mut r) => {
                     #[cfg(feature = "attestation")]
                     if let Some(auditor) = &state.auditor {
                         let ids: Vec<u32> = v
@@ -922,6 +926,14 @@ async fn classify_handler(
                             })
                             .unwrap_or_default();
                         auditor.log("classify", &r.model, &r.id, &prompt, &ids, &r.label);
+                    }
+                    if want_timings {
+                        r.timings = Some(timings::HttpTimings::new(
+                            &v,
+                            seq,
+                            client.engine_ready_ms(),
+                            started.elapsed().as_secs_f64() * 1000.0,
+                        ));
                     }
                     (StatusCode::OK, Json(r)).into_response()
                 }
@@ -950,6 +962,7 @@ async fn systemone_handler(
     State(state): State<Arc<AppState>>,
     body: Result<Json<systemone::Json>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
+    let started = Instant::now();
     let model = match &state.systemone {
         systemone::Support::Ready(m) => m,
         systemone::Support::NotDecisionModel => {
@@ -986,7 +999,12 @@ async fn systemone_handler(
             return response;
         }
     }
-    let line = match serde_json::to_string(&systemone::DecisionModel::ipc_request(&plan)) {
+    let want_timings = matches!(body.get("timings"), Some(systemone::Json::Bool(true)));
+    let mut ipc = systemone::DecisionModel::ipc_request(&plan);
+    if want_timings {
+        ipc["timings"] = Value::Bool(true);
+    }
+    let line = match serde_json::to_string(&ipc) {
         Ok(l) => l,
         Err(e) => {
             return error_response(
@@ -995,10 +1013,11 @@ async fn systemone_handler(
             )
         }
     };
-    let mut rx = match state.client.request(line).await {
-        Ok(rx) => rx,
+    let (seq, mut rx) = match state.client.request_seq(line).await {
+        Ok(job) => job,
         Err(full) => return queue_full_response(full.max_in_flight),
     };
+    let client = state.client.clone();
     let model_label = body
         .get("model")
         .and_then(|m| match m {
@@ -1022,7 +1041,7 @@ async fn systemone_handler(
                 return engine_error_response(&err);
             }
             return match model.build_response(&parsed, &v, model_label) {
-                Ok(r) => {
+                Ok(mut r) => {
                     #[cfg(feature = "attestation")]
                     if let Some(auditor) = &audit_sink {
                         let text = serde_json::to_string(&r).unwrap_or_default();
@@ -1034,6 +1053,14 @@ async fn systemone_handler(
                             &[],
                             &text,
                         );
+                    }
+                    if want_timings {
+                        r.timings = Some(timings::HttpTimings::new(
+                            &v,
+                            seq,
+                            client.engine_ready_ms(),
+                            started.elapsed().as_secs_f64() * 1000.0,
+                        ));
                     }
                     (StatusCode::OK, Json(r)).into_response()
                 }
