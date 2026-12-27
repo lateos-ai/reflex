@@ -15,8 +15,9 @@
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
@@ -66,6 +67,11 @@ pub struct ReflexClient {
     job_tx: mpsc::Sender<Job>,
     child_alive: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
+    /// Milliseconds from spawning the child to its `REFLEX_STDIO_READY` line
+    /// (process start plus model load), set once when that line arrives.
+    ready_ms: Arc<OnceLock<f64>>,
+    /// Jobs accepted so far: the next job's sequence number.
+    jobs: Arc<AtomicU64>,
     in_flight: Arc<AtomicUsize>,
     max_in_flight: usize,
 }
@@ -98,6 +104,7 @@ impl ReflexClient {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        let spawned_at = Instant::now();
         let mut child: Child = cmd
             .spawn()
             .with_context(|| format!("spawning `{reflex_bin} stdio {gguf_path}`"))?;
@@ -107,6 +114,7 @@ impl ReflexClient {
         let stderr = child.stderr.take().expect("piped stderr");
 
         let ready = Arc::new(AtomicBool::new(false));
+        let ready_ms = Arc::new(OnceLock::new());
 
         // Forward the child's stderr line-by-line so `REFLEX_STDIO_READY`/model-load
         // diagnostics/panics are still visible, just prefixed to distinguish them
@@ -120,12 +128,14 @@ impl ReflexClient {
         // from this signal.
         {
             let ready = Arc::clone(&ready);
+            let ready_ms = Arc::clone(&ready_ms);
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 loop {
                     match lines.next_line().await {
                         Ok(Some(line)) => {
                             if line.starts_with("REFLEX_STDIO_READY") {
+                                let _ = ready_ms.set(spawned_at.elapsed().as_secs_f64() * 1000.0);
                                 ready.store(true, Ordering::SeqCst);
                             }
                             eprintln!("[reflex] {line}");
@@ -175,6 +185,8 @@ impl ReflexClient {
             job_tx,
             child_alive,
             ready,
+            ready_ms,
+            jobs: Arc::new(AtomicU64::new(0)),
             in_flight: Arc::new(AtomicUsize::new(0)),
             max_in_flight: max_in_flight.max(1),
         })
@@ -207,10 +219,29 @@ impl ReflexClient {
     /// timeout/disconnect) is safe: the worker still drains the job's output so the
     /// IPC stream stays in sync, or skips the job outright if it hadn't started.
     pub async fn request(&self, line: String) -> Result<mpsc::Receiver<Value>, QueueFull> {
+        self.request_seq(line).await.map(|(_, rx)| rx)
+    }
+
+    /// Milliseconds from spawning `reflex stdio` to its `REFLEX_STDIO_READY` line:
+    /// the engine's own cold start (process start plus model load). `None` until
+    /// the model has loaded.
+    pub fn engine_ready_ms(&self) -> Option<f64> {
+        self.ready_ms.get().copied()
+    }
+
+    /// [`Self::request`], plus the job's sequence number among the jobs this
+    /// process accepted (0 for the first). Jobs run in the order they reach the
+    /// worker, so job 0 is the one that waited for the model to load, unless two
+    /// requests raced for the first slot.
+    pub async fn request_seq(
+        &self,
+        line: String,
+    ) -> Result<(u64, mpsc::Receiver<Value>), QueueFull> {
         let permit =
             InFlightPermit::try_acquire(&self.in_flight, self.max_in_flight).ok_or(QueueFull {
                 max_in_flight: self.max_in_flight,
             })?;
+        let seq = self.jobs.fetch_add(1, Ordering::SeqCst);
         let (events_tx, events_rx) = mpsc::channel(64);
         if self
             .job_tx
@@ -230,7 +261,7 @@ impl ReflexClient {
                 }))
                 .await;
         }
-        Ok(events_rx)
+        Ok((seq, events_rx))
     }
 }
 
@@ -362,6 +393,32 @@ mod tests {
             },
             events_rx,
         )
+    }
+
+    /// Jobs are numbered from 0 in the order they're accepted (a refused job takes
+    /// no number), and the ready time reads back once it's set.
+    #[tokio::test]
+    async fn request_seq_numbers_accepted_jobs_and_reports_ready_ms() {
+        let (job_tx, mut job_rx) = mpsc::channel(4);
+        let client = ReflexClient {
+            job_tx,
+            child_alive: Arc::new(AtomicBool::new(true)),
+            ready: Arc::new(AtomicBool::new(false)),
+            ready_ms: Arc::new(OnceLock::new()),
+            jobs: Arc::new(AtomicU64::new(0)),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_in_flight: 2,
+        };
+        assert_eq!(client.engine_ready_ms(), None);
+        let (a, _rx_a) = client.request_seq("a".into()).await.unwrap();
+        let (b, _rx_b) = client.request_seq("b".into()).await.unwrap();
+        assert!(client.request_seq("c".into()).await.is_err(), "queue full");
+        assert_eq!((a, b), (0, 1));
+        drop(job_rx.recv().await.unwrap());
+        let (c, _rx_c) = client.request_seq("d".into()).await.unwrap();
+        assert_eq!(c, 2);
+        client.ready_ms.set(812.5).unwrap();
+        assert_eq!(client.engine_ready_ms(), Some(812.5));
     }
 
     #[test]

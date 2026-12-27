@@ -15,6 +15,7 @@
 //! different token lengths aren't comparable; the response says so in `warning`.
 
 use crate::openai::{ipc_json_schema, RawMessage, ResponseFormat};
+use crate::timings::HttpTimings;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -46,6 +47,10 @@ pub struct ClassifyRequest {
     /// that are complete matches; if none are, the engine returns a 400.
     #[serde(default)]
     pub response_format: Option<ResponseFormat>,
+    /// `true` asks the engine for its timings and adds a `timings` object to the
+    /// response (see `timings.rs`). Off by default.
+    #[serde(default)]
+    pub timings: bool,
 }
 
 /// Where the prompt comes from, after [`validate`].
@@ -99,7 +104,7 @@ pub fn request_bytes(prompt: &str, labels: &[String]) -> usize {
 /// filters labels there (the engine validates the schema against its tokenizer).
 pub fn ipc_request(prompt: &str, req: &ClassifyRequest) -> Result<Value, String> {
     let schema = ipc_json_schema(req.response_format.as_ref())?;
-    Ok(match schema {
+    let mut v = match schema {
         Some(schema) => serde_json::json!({
             "prompt": prompt,
             "candidates": req.labels,
@@ -111,7 +116,11 @@ pub fn ipc_request(prompt: &str, req: &ClassifyRequest) -> Result<Value, String>
             "candidates": req.labels,
             "temperature": req.temperature.unwrap_or(1.0),
         }),
-    })
+    };
+    if req.timings {
+        v["timings"] = Value::Bool(true);
+    }
+    Ok(v)
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -147,6 +156,9 @@ pub struct ClassifyResponse {
     /// length alone and the probabilities are not a fair comparison.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// Only when the request set `"timings": true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timings: Option<HttpTimings>,
 }
 
 /// [`ClassifyResponse::warning`]'s text, when the labels' token counts differ.
@@ -205,6 +217,7 @@ pub fn build_response(
         entropy: v.get("entropy").and_then(Value::as_f64).unwrap_or(0.0) as f32,
         warning: length_warning(&labels),
         labels,
+        timings: None,
     })
 }
 
@@ -273,11 +286,23 @@ mod tests {
         let r = req(serde_json::json!({
             "prompt": "Q:", "labels": [" a"], "use_pinned": true, "pin_prefix": true,
             "import_kv": "/tmp/a.kv", "export_kv": "/tmp/b.kv", "slot": 0, "file": "x",
-            "candidates": [" b"], "timings": true, "json_schema": {"type": "object"},
+            "candidates": [" b"], "json_schema": {"type": "object"},
         }));
         assert_eq!(
             serde_json::to_string(&ipc_request("Q:", &r).unwrap()).unwrap(),
             r#"{"candidates":[" a"],"prompt":"Q:","temperature":1.0}"#
+        );
+    }
+
+    #[test]
+    fn timings_reaches_the_engine_only_when_requested() {
+        let off = req(serde_json::json!({"prompt": "Q:", "labels": [" a"]}));
+        assert!(!off.timings);
+        assert!(ipc_request("Q:", &off).unwrap().get("timings").is_none());
+        let on = req(serde_json::json!({"prompt": "Q:", "labels": [" a"], "timings": true}));
+        assert_eq!(
+            serde_json::to_string(&ipc_request("Q:", &on).unwrap()).unwrap(),
+            r#"{"candidates":[" a"],"prompt":"Q:","temperature":1.0,"timings":true}"#
         );
     }
 

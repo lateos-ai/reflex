@@ -422,6 +422,36 @@ Warm, llama-server is as fast or faster:
 See [docs/design/decision-models.md](../../docs/design/decision-models.md#results) and
 [docs/design/nemotron-decision.md](../../docs/design/nemotron-decision.md#against-llamacpp).
 
+### `"timings": true` on `/v1/classify` and `/v1/systemone`
+
+Add `"timings": true` to either request and the response gains a `timings` object.
+It splits the time a caller measured into what happened outside this process, in it,
+and in the engine. That matters on a serverless endpoint, where a cold request's wait is
+mostly the platform starting a container. Without the flag the response is unchanged.
+
+```json
+"timings": {
+  "engine_ready_ms": 1180.4,
+  "first_request": true,
+  "adapter_ms": 1207.9,
+  "engine": {"parse_ms": 0.02, "model_ms": 11.6, "pinned_seq_len": 0, "pinned_bytes": 0}
+}
+```
+
+(Illustrative values, not a measurement.)
+
+- `engine_ready_ms`: from this sidecar spawning `reflex stdio` to the engine's ready
+  line. That is the engine's own cold start, process start plus model load, and it is the
+  same on every request a process serves.
+- `first_request`: `true` on the first engine job the process accepted, the one that
+  waited for the model to load.
+- `adapter_ms`: from the handler receiving the request to building the response,
+  including any wait in the queue or for the model.
+- `engine`: the engine's per-request timings as it reported them (the IPC `timings`
+  object, [docs/reference.md](../../docs/reference.md)).
+
+What you measured minus `adapter_ms` is time spent outside this process.
+
 ### `POST /v1/embeddings`
 
 OpenAI's embeddings API, for an embedding GGUF (a model with bidirectional attention
