@@ -3460,36 +3460,7 @@ impl Model {
                 scale: 1.0f32 / (head_dim as f32).sqrt(),
                 window,
             };
-            // Tensor cores (f16 weights only: f32 weights keep the f32 tiled kernel),
-            // then the tiled kernel, then the online one. `REFLEX_ATTN_TILED=0`
-            // forces the online kernel. See docs/design/causal-mma-attention.md.
-            if self.attn_tiled.enabled()
-                && self.weights_dtype == WeightsDtype::F16
-                && attn_mma_preferred(rows, start_pos, shape.group_size)
-                && attn_tiled_fits(&shape)
-                && self.attn_mma.usable(&self.device, &shape)
-            {
-                return self.attention_mma_causal(q, k_cache, v_cache, &shape);
-            }
-            if attn_tiled_preferred(rows, start_pos, shape.group_size)
-                && self.attn_tiled.enabled()
-                && attn_tiled_fits(&shape)
-            {
-                if let Some(kernel) =
-                    self.attn_tiled
-                        .kernel(&self.device, head_dim, k_cache.dtype())?
-                {
-                    return launch_attention_tiled(
-                        &self.device,
-                        kernel,
-                        q,
-                        k_cache,
-                        v_cache,
-                        &shape,
-                    );
-                }
-            }
-            return self.attention_online(q, k_cache, v_cache, shape);
+            return self.attention_prefill_causal(q, k_cache, v_cache, shape);
         }
         let (k_cache, v_cache) = (k_cache.f32()?, v_cache.f32()?);
         let mut dev_out = self
@@ -3527,6 +3498,43 @@ impl Model {
                 .map_err(|e| crate::gpu_err!(e, "attn_prefill launch: {e}"))?;
         }
         Ok(dev_out)
+    }
+
+    /// The causal half of [`Self::attention_prefill`] for a caller-built shape:
+    /// tensor cores (f16 weights only: f32 weights keep the f32 tiled kernel),
+    /// then the tiled kernel, then the online one, each where its rule and the
+    /// shape allow. `REFLEX_ATTN_TILED=0` forces the online kernel. All three
+    /// read `shape.scale`, so a model whose attention scale isn't
+    /// 1/sqrt(head_dim) (Granite 4.0-H's `attention.scale`) calls this directly.
+    /// See docs/design/causal-mma-attention.md.
+    pub(super) fn attention_prefill_causal(
+        &self,
+        q: &CudaSlice<f32>,
+        k_cache: &KvView,
+        v_cache: &KvView,
+        shape: OnlineAttnShape,
+    ) -> Result<CudaSlice<f32>, ReflexError> {
+        let (rows, start_pos) = (shape.rows, shape.start_pos);
+        if self.attn_tiled.enabled()
+            && self.weights_dtype == WeightsDtype::F16
+            && attn_mma_preferred(rows, start_pos, shape.group_size)
+            && attn_tiled_fits(&shape)
+            && self.attn_mma.usable(&self.device, &shape)
+        {
+            return self.attention_mma_causal(q, k_cache, v_cache, &shape);
+        }
+        if attn_tiled_preferred(rows, start_pos, shape.group_size)
+            && self.attn_tiled.enabled()
+            && attn_tiled_fits(&shape)
+        {
+            if let Some(kernel) =
+                self.attn_tiled
+                    .kernel(&self.device, shape.qk_dim, k_cache.dtype())?
+            {
+                return launch_attention_tiled(&self.device, kernel, q, k_cache, v_cache, &shape);
+            }
+        }
+        self.attention_online(q, k_cache, v_cache, shape)
     }
 
     /// In-place residual add: `a[i] += b[i]`, both already device-resident

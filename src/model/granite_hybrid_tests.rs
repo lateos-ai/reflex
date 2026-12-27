@@ -4,6 +4,7 @@
 //! docs/design/mamba2-hybrid.md.
 
 use super::config::{parse_granite_hybrid_config, parse_model_config, Mamba2Config};
+use super::kernels::ATTN_TILED_MIN_ROWS;
 use super::kolibri_config_tests::{Header, Val};
 use super::*;
 use crate::gguf::GgufFile;
@@ -703,4 +704,94 @@ fn granite_real_model_batched_prefill_matches_sequential() {
     // after 3 here, as llama.cpp does).
     let ids = greedy(&model, "The capital of France is", 8);
     assert!(!ids.is_empty() && ids.len() <= 8, "{ids:?}");
+}
+
+/// Relative L2 distance between two logit vectors.
+fn rel_l2(a: &[f32], b: &[f32]) -> f64 {
+    let diff: f64 = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+    let norm: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum();
+    (diff / norm).sqrt()
+}
+
+/// Greedy ids and first-token logits for `prompt`.
+fn ids_and_first_logits(model: &Model, prompt: &str, n: usize) -> (Vec<u32>, Vec<f32>) {
+    let mut first = Vec::new();
+    let (ids, _) = model
+        .generate(
+            prompt,
+            n,
+            None,
+            &SamplingParams::default(),
+            |l| {
+                if first.is_empty() {
+                    first = l.to_vec()
+                }
+            },
+            |_, _| {},
+        )
+        .expect("generate");
+    (ids, first)
+}
+
+/// Long-prompt prefill attention on a real Granite 4.0-H (head dim 64 or 128,
+/// GQA group 3 or 4, its muP `attention.scale`): the tiled kernel against the online one with f32
+/// weights, then tensor cores against the tiled kernel with f16 weights, on a
+/// ~100-token and a ~2K-token prompt. Compares first-token logits and 8 greedy ids;
+/// a wrong scale on any path would show as a large logit difference.
+#[test]
+#[ignore]
+fn granite_real_model_long_prompt_attention_kernels_agree() {
+    let path = std::env::var("REFLEX_TEST_GGUF")
+        .expect("set REFLEX_TEST_GGUF to a Granite 4.0-H (granitehybrid) GGUF");
+    let file = GgufFile::open(&path).expect("open REFLEX_TEST_GGUF");
+    let readme = std::fs::read_to_string("README.md").expect("read README.md");
+    let prompts: Vec<String> = [450, 9000]
+        .iter()
+        .map(|&n| readme.chars().take(n).collect())
+        .collect();
+
+    let f32m = load(&file, WeightsDtype::F32);
+    let g = f32m.granite.as_ref().expect("granite model");
+    let head_dim = g.cfg.head_dim;
+    assert!(
+        matches!(head_dim, 64 | 128),
+        "expected a d64 or d128 Granite (350M, 1B, Micro), got {head_dim}"
+    );
+    for prompt in &prompts {
+        let rows = f32m.granite_prompt_ids(prompt).expect("encode").len();
+        assert!(
+            rows >= ATTN_TILED_MIN_ROWS,
+            "prompt too short: {rows} tokens"
+        );
+        f32m.attn_tiled.set_enabled(false);
+        let (online_ids, online) = ids_and_first_logits(&f32m, prompt, 8);
+        assert!(!f32m.attn_tiled.loaded(head_dim), "online run loaded tiled");
+        f32m.attn_tiled.set_enabled(true);
+        let (tiled_ids, tiled) = ids_and_first_logits(&f32m, prompt, 8);
+        assert!(
+            f32m.attn_tiled.loaded(head_dim),
+            "the tiled path didn't run"
+        );
+        assert!(!f32m.attn_mma.loaded(head_dim), "f32 weights loaded mma");
+        let e = rel_l2(&tiled, &online);
+        eprintln!("f32, {rows} tokens: tiled vs online rel_l2={e:e}, ids {tiled_ids:?}");
+        assert!(e < 1e-4, "tiled vs online rel_l2 {e:e}");
+        assert_eq!(tiled_ids, online_ids, "{rows} tokens: greedy ids");
+    }
+    drop(f32m);
+
+    let f16m = load(&file, WeightsDtype::F16);
+    for prompt in &prompts {
+        let rows = f16m.granite_prompt_ids(prompt).expect("encode").len();
+        f16m.attn_mma.set_enabled(false);
+        let (tiled_ids, tiled) = ids_and_first_logits(&f16m, prompt, 8);
+        f16m.attn_mma.set_enabled(true);
+        let (mma_ids, mma) = ids_and_first_logits(&f16m, prompt, 8);
+        let e = rel_l2(&mma, &tiled);
+        eprintln!(
+            "f16, {rows} tokens: mma vs tiled rel_l2={e:e}, mma loaded {}, ids {mma_ids:?} vs {tiled_ids:?}",
+            f16m.attn_mma.loaded(head_dim)
+        );
+        assert!(e < 3e-3, "mma vs tiled rel_l2 {e:e}");
+    }
 }

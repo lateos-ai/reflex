@@ -526,26 +526,35 @@ impl Model {
             .map_err(|e| crate::gpu_err!(e, "granite kv-cache dtod v: {e}"))?;
         prof_mark(PrefillPhase::KvCopy, LayerKind::Attn)?;
         let filled = 0..(start_pos + rows) * kv_stride;
-        let attn = self.attention_online(
-            &q,
-            // Granite always keeps an f32 cache (REFLEX_KV_CACHE=f16 is rejected).
-            &KvView::F32(k_cache.slice(filled.clone())),
-            &KvView::F32(v_cache.slice(filled)),
-            OnlineAttnShape {
-                rows,
-                start_pos,
-                num_q_heads: nq,
-                group_size: nq / nkv,
-                qk_dim: hd,
-                v_dim: hd,
-                k_pos_stride: kv_stride,
-                k_head_stride: hd,
-                v_pos_stride: kv_stride,
-                v_head_stride: hd,
-                scale: cfg.attention_scale,
-                window: 0,
-            },
-        )?;
+        // Granite always keeps an f32 cache (REFLEX_KV_CACHE=f16 is rejected).
+        let (kc, vc) = (
+            KvView::F32(k_cache.slice(filled.clone())),
+            KvView::F32(v_cache.slice(filled)),
+        );
+        let shape = OnlineAttnShape {
+            rows,
+            start_pos,
+            num_q_heads: nq,
+            group_size: nq / nkv,
+            qk_dim: hd,
+            v_dim: hd,
+            k_pos_stride: kv_stride,
+            k_head_stride: hd,
+            v_pos_stride: kv_stride,
+            v_head_stride: hd,
+            // muP `attention.scale`, not 1/sqrt(head_dim): this is why prefill
+            // calls `attention_prefill_causal` with a full shape instead of
+            // `attention_prefill`, which fixes the scale at 1/sqrt(head_dim).
+            scale: cfg.attention_scale,
+            window: 0,
+        };
+        // Decode stays on the online kernel; prefill takes tensor cores or the
+        // tiled kernel where their rules allow.
+        let attn = if rows == 1 {
+            self.attention_online(&q, &kc, &vc, shape)?
+        } else {
+            self.attention_prefill_causal(&q, &kc, &vc, shape)?
+        };
         prof_mark(PrefillPhase::Attention, LayerKind::Attn)?;
         self.granite_mm(&attn, &w.attn_output, rows)
     }
