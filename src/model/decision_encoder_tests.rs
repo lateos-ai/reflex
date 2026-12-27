@@ -43,8 +43,37 @@ fn load() -> Model {
     Model::load(device, &file).expect("load decision model")
 }
 
+/// A JSON string literal, escaped the way `serde_json::to_string` escapes it
+/// (written out by hand because `serde_json` is only a dependency with the
+/// `json-output` feature, and this test builds without it).
 fn quote(s: &str) -> String {
-    serde_json::to_string(s).expect("string")
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(feature = "json-output")]
+#[test]
+fn quote_matches_serde_json() {
+    let mut cases: Vec<String> = SMOKE.iter().map(|(s, _, _)| s.to_string()).collect();
+    cases.push("q\"b\\s\n\r\t\u{8}\u{c}\u{1}\u{1f}\u{7f} \u{e9}\u{1f600}".to_string());
+    for s in &cases {
+        assert_eq!(quote(s), serde_json::to_string(s).unwrap(), "{s:?}");
+    }
 }
 
 /// The sidecar's parts for a question on `{"ticket": state}` with
