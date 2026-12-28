@@ -10,6 +10,8 @@
 This file gives an agent the literal commands to run Reflex on each supported platform.
 Every command below is real and has been executed against real GPU hardware at least
 once — see each platform's linked README for the measured numbers and any caveats.
+A copy of this file is served at <https://mcp.lateos.ai/llms.txt>, with measured
+cold-start numbers (n, date, GPU, command) at <https://mcp.lateos.ai/benchmarks/>.
 
 ## Prerequisites, all platforms
 
@@ -49,6 +51,10 @@ Runpod load-balancing first, then the Hub queue worker and AWS scale-to-zero. Th
 Reflex is built for is a single cold decision (`POST /v1/classify`), not warm chat.
 Pin a published image digest, not `:latest` (digests in
 [`docs/reference.md`](docs/reference.md#published-images)).
+To put auth, request caps, an exact-request cache and a daily GPU-second budget in
+front of that endpoint, deploy the Cloudflare Worker in
+<https://github.com/lateos-ai/reflex-cloudflare> (`packages/edge-router`); it forwards
+`/v1/classify` and `/v1/systemone` unchanged.
 
 ## Docker (any host with `nvidia-container-toolkit`)
 

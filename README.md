@@ -189,6 +189,7 @@ table below is the long form.
 | AWS, always warm (load balancer, HTTPS) | [docs/aws-deployment-warm.md](docs/aws-deployment-warm.md) |
 | Runpod serverless, load-balancing endpoint | [serverless/runpod](serverless/runpod/README.md) |
 | Runpod Hub, queue-based worker (one-click deploy) | [Hub listing](https://console.runpod.io/hub/listing/lateos-ai/reflex) · [.runpod](.runpod/README.md) |
+| Cloudflare Worker in front of a scale-to-zero endpoint (auth, limits, cache, daily GPU budget) | [lateos-ai/reflex-cloudflare](https://github.com/lateos-ai/reflex-cloudflare) |
 | Modal (Modal Server, L4) | [.modal](.modal/README.md) |
 | Kubernetes (one Job per invocation) | [docs/reference.md](docs/reference.md#kubernetes) |
 | Embedding in another program | C FFI (`include/reflex_engine.h`), local IPC (`reflex stdio`/`uds`) |
@@ -293,6 +294,9 @@ The reasoning, and what the engine may grow instead:
   Python bindings and C header
 - [docs/gpu-ci.md](docs/gpu-ci.md): the nightly GPU workflow
 - [CHANGELOG.md](CHANGELOG.md): what has been built, in order
+- [mcp.lateos.ai](https://mcp.lateos.ai/): `llms.txt`, an MCP `server.json` and a
+  benchmarks page that keeps the serverless wait and the engine time apart
+  ([source](https://github.com/lateos-ai/reflex-cloudflare/tree/main/apps/docs))
 
 ## License and contributing
 
