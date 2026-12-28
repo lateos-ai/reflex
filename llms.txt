@@ -10,6 +10,8 @@
 This file gives an agent the literal commands to run Reflex on each supported platform.
 Every command below is real and has been executed against real GPU hardware at least
 once — see each platform's linked README for the measured numbers and any caveats.
+A copy of this file is served at <https://mcp.lateos.ai/llms.txt>, with measured
+cold-start numbers (n, date, GPU, command) at <https://mcp.lateos.ai/benchmarks/>.
 
 ## Prerequisites, all platforms
 

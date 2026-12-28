@@ -294,6 +294,9 @@ The reasoning, and what the engine may grow instead:
   Python bindings and C header
 - [docs/gpu-ci.md](docs/gpu-ci.md): the nightly GPU workflow
 - [CHANGELOG.md](CHANGELOG.md): what has been built, in order
+- [mcp.lateos.ai](https://mcp.lateos.ai/): `llms.txt`, an MCP `server.json` and a
+  benchmarks page that keeps the serverless wait and the engine time apart
+  ([source](https://github.com/lateos-ai/reflex-cloudflare/tree/main/apps/docs))
 
 ## License and contributing
 

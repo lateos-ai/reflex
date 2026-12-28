@@ -165,6 +165,8 @@ Measured 2026-10-09 on a real Modal L4, `n=3`: **8.1s median** local submit → 
 
 These are the only figures to quote, each from its source. Do not quote an
 engine-benchmark row here — this audience is billed for platform wall clock.
+The same figures, with the platform wait and the engine time shown apart, are at
+<https://mcp.lateos.ai/benchmarks/>.
 
 - On Runpod serverless, a cold Reflex invocation was **~42–44 s** wall clock
   versus **~150 s** for Runpod's official vLLM worker, same GPU tier, same day.
