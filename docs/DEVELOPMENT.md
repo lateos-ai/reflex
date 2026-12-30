@@ -410,6 +410,11 @@ in `test-data/` locally:
   those architectures by name. `test-data/granite-tokenizer.gguf` is the tokenizer-only
   file for the `dbrx` pre-type golden test. Sources:
   [design/mamba2-hybrid.md](design/mamba2-hybrid.md).
+- `test-data/llama-3.2-1b-header.gguf` is the real header (metadata and tensor table) of
+  `bartowski/Llama-3.2-1B-Instruct-GGUF`'s `Q4_K_M`, made with
+  `scripts/gguf_tokenizer_only.py --keep-tensor-table`. It backs the host-only
+  `rope_freqs.weight` tests in `src/model/rope_freqs_tests.rs` (Llama 3.1+ RoPE
+  frequency factors). Those tests skip if the file is missing.
 - `test-data/tinyllama-1.1b-chat-tokenizer.gguf` and `qwen3-0.6b-tokenizer.gguf` are
   tokenizer-only files (`scripts/gguf_tokenizer_only.py`) for the continuation-encoding
   tests in `src/tokenizer.rs` and the `json_schema` mask tests in

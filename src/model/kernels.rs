@@ -2946,6 +2946,27 @@ impl Model {
             shared_mem_bytes: 0,
         };
 
+        if let (RopeType::Norm, Some(ff)) = (rope_type, &self.rope_ff) {
+            let factors = *ff.factors.f32()?.device_ptr();
+            unsafe {
+                ff.k.function
+                    .clone()
+                    .launch(
+                        launch_cfg,
+                        (
+                            t,
+                            position as u32,
+                            num_heads as u32,
+                            head_dim as u32,
+                            rotary_dim as u32,
+                            base,
+                            factors,
+                        ),
+                    )
+                    .map_err(|e| crate::gpu_err!(e, "rope_norm_ff launch: {e}"))?;
+            }
+            return Ok(());
+        }
         let kernel = match rope_type {
             RopeType::Neox => &self.rope_k,
             RopeType::Norm => self.rope_norm_k.as_ref().ok_or_else(|| {
@@ -3003,6 +3024,29 @@ impl Model {
             shared_mem_bytes: 0,
         };
 
+        if let (RopeType::Norm, Some(ff)) = (rope_type, &self.rope_ff) {
+            let factors = *ff.factors.f32()?.device_ptr();
+            unsafe {
+                ff.batch_k
+                    .function
+                    .clone()
+                    .launch(
+                        launch_cfg,
+                        (
+                            t,
+                            start_pos as u32,
+                            num_heads as u32,
+                            head_dim as u32,
+                            rotary_dim as u32,
+                            rows as u32,
+                            base,
+                            factors,
+                        ),
+                    )
+                    .map_err(|e| crate::gpu_err!(e, "rope_norm_ff_batch launch: {e}"))?;
+            }
+            return Ok(());
+        }
         let kernel = match rope_type {
             RopeType::Neox => &self.rope_batch_k,
             RopeType::Norm => self.rope_norm_batch_k.as_ref().ok_or_else(|| {
