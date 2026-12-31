@@ -464,6 +464,7 @@ impl Model {
             rope_norm_k: None,
             rope_norm_batch_k: None,
             rope_ff: None,
+            muse: None,
             silu_k,
             gemv_k,
             gemv_f16_k,

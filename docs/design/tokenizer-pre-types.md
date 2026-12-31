@@ -29,6 +29,8 @@ the code that runs them in `src/unicode.cpp`.
 | `gigachat` | `Gpt2` | `GPT2` | as `gpt-2` | `gigachat-tokenizer.gguf` |
 | `glm4` | `Llama3` | `CHATGLM4`: the `LLAMA3` regex, `ignore_merges`, and no BOS (`special_bos_id` nulled) | as `llama-bpe`, BOS off | `glm4-tokenizer.gguf` |
 | `pixtral`, `tekken`, `nemotron-3.5-embed` | `Tekken` | `pixtral` is `LLAMA3` at `79e2e74` and `TEKKEN` in later llama.cpp; `nemotron-3.5-embed` is later llama.cpp's `NEMOTRON_3_5_EMBD` | Mistral's Tekken regex with `ignore_merges`, matched with HF `tokenizers`' semantics (see the gotcha below) | `nemotron-3.5-embed-tokenizer.gguf` (vs HF `tokenizers`) |
+| `llama4` | `Gpt4o` | later llama.cpp's `GPT4O` (not in `79e2e74`) | the o200k regex: Tekken's words plus `(?i:'s\|'t\|'re\|'ve\|'m\|'ll\|'d)?`, digit runs up to 3 (`o200k_match`) | `muse-glimmer-llama4-tokenizer.gguf` (vs HF `tokenizers`) |
+| `inkling2` | `Inkling2` | later llama.cpp's `GPT4O` with `ignore_merges` (`d2bceda3`); it nulls the default BOS id, but the file's `bos_token_id` key is read afterwards and wins | as `llama4`, plus `ignore_merges` | `muse-glimmer-inkling2-tokenizer.gguf` (vs HF `tokenizers`) |
 
 A missing key keeps the Qwen2 split, which is what every gpt2 vocab got before. That way
 a file that loaded before still tokenizes the same (apart from the 2026-10-13 `qwen2`

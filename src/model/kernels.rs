@@ -3593,6 +3593,38 @@ impl Model {
         self.launch_add(a, b, a.len())
     }
 
+    /// In-place output gate: `x[i] *= sigmoid(gate[i])` (`sigmoid_gate_kernel`,
+    /// the same kernel Qwen3.5's gated attention uses). Row-count agnostic, so
+    /// one call serves a decode row or a whole batched prefill.
+    pub(super) fn sigmoid_gate_inplace(
+        &self,
+        x: &mut CudaSlice<f32>,
+        gate: &CudaSlice<f32>,
+    ) -> Result<(), ReflexError> {
+        if x.len() != gate.len() {
+            return Err(crate::reflex_err!(
+                Other,
+                "sigmoid_gate_inplace: {} values but {} gates",
+                x.len(),
+                gate.len()
+            ));
+        }
+        let n = x.len() as u32;
+        let threads = 256u32;
+        let launch_cfg = LaunchConfig {
+            grid_dim: (n.div_ceil(threads).max(1), 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.sigmoid_gate_k
+                .function
+                .clone()
+                .launch(launch_cfg, (x, gate, n))
+                .map_err(|e| crate::gpu_err!(e, "sigmoid_gate launch: {e}"))
+        }
+    }
+
     /// Row-broadcast add: `a` is `[a.len() / b.len(), b.len()]` row-major and
     /// every row gets `b` added (`add_kernel` with `m = b.len()`). Used for
     /// Qwen2's Q/K/V biases in batched prefill.

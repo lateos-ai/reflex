@@ -163,6 +163,62 @@ pub(super) enum LayerWeights {
     Dense(DenseLayerWeights),
     Moe(MoeLayerWeights),
     Kolibri(Box<KolibriLayerWeights>),
+    Muse(Box<MuseLayerWeights>),
+}
+
+/// One Muse Glimmer (`muse-glimmer`) layer: Kolibri-1's attention layout
+/// (`attn_mode`, sandwich norms) with an output gate, and a dense SwiGLU FFN:
+///
+/// ```text
+/// a   = attn_norm(x)
+/// h   = x + post_attention_norm( Wo( attn(a) * sigmoid(Wgate a) ) )
+/// out = h + post_ffw_norm( swiglu( ffn_norm(h) ) )
+/// ```
+///
+/// Both post norms use [`MUSE_POST_NORM_EPS`]. Conventions:
+/// docs/design/muse-glimmer.md.
+pub(super) struct MuseLayerWeights {
+    pub(super) attn_norm: Weight,
+    pub(super) attn_q: Weight,
+    pub(super) attn_k: Weight,
+    pub(super) attn_v: Weight,
+    pub(super) attn_output: Weight,
+    /// Always present; `Option` only to share `Model::forward_attn_block`'s
+    /// signature.
+    pub(super) attn_q_norm: Option<Weight>,
+    pub(super) attn_k_norm: Option<Weight>,
+    pub(super) attn_gate: Weight,
+    pub(super) post_attention_norm: Weight,
+    pub(super) ffn_norm: Weight,
+    pub(super) ffn_gate: Weight,
+    pub(super) ffn_up: Weight,
+    pub(super) ffn_down: Weight,
+    pub(super) post_ffw_norm: Weight,
+    /// RoPE on/off and sliding window for this layer.
+    pub(super) attn_mode: AttnMode,
+}
+
+/// Muse Glimmer's per-layer matmul tensors (`blk.{i}.<name>.weight`), the
+/// ones that may stay quantized-resident.
+pub(super) const MUSE_MATMUL_TENSORS: [&str; 8] = [
+    "attn_q",
+    "attn_k",
+    "attn_v",
+    "attn_gate",
+    "attn_output",
+    "ffn_gate",
+    "ffn_up",
+    "ffn_down",
+];
+
+/// What [`Model::forward_attn_block`] adds around plain dense attention: an
+/// output gate (Muse Glimmer: `attn * sigmoid(Wgate a)` before O-proj, from
+/// the attention-norm output `a`) and a post-O-proj norm with its epsilon
+/// (Kolibri-1, Muse Glimmer).
+#[derive(Clone, Copy, Default)]
+pub(super) struct AttnExtras<'w> {
+    pub(super) gate: Option<&'w Weight>,
+    pub(super) post_norm: Option<(&'w Weight, f32)>,
 }
 
 impl Model {
@@ -183,28 +239,33 @@ impl Model {
         policy: &WeightPolicy,
         init: LoadInit<'scope>,
     ) -> Result<Self, ReflexError> {
-        let kolibri = match file
+        let architecture = file
             .metadata
             .get("general.architecture")
-            .and_then(GgufValue::as_str)
-        {
+            .and_then(GgufValue::as_str);
+        let kolibri = match architecture {
             Some("kolibri1") => Some(parse_kolibri_config(file)?.0),
             _ => None,
         };
-        let (cfg, block_count, expert_used_count) = match &kolibri {
-            Some(kc) => (
+        let muse = match architecture {
+            Some("muse-glimmer") => Some(parse_muse_config(file)?.0),
+            _ => None,
+        };
+        let (cfg, block_count, expert_used_count) = match (&kolibri, &muse) {
+            (Some(kc), _) => (
                 kc.layer.clone(),
                 kc.sliding_layers.len(),
                 Some(kc.expert_used_count),
             ),
-            None => {
+            (None, Some(mc)) => (mc.layer.clone(), mc.sliding_layers.len(), None),
+            (None, None) => {
                 let (cfg, block_count, moe) = parse_model_config(file)?;
                 (cfg, block_count, moe.map(|m| m.expert_used_count))
             }
         };
         // An embedding model's settings (`encoder.rs`), checked before any upload.
-        let encoder_cfg = match (&kolibri, file.metadata.get("general.architecture")) {
-            (None, Some(GgufValue::String(arch))) => parse_encoder_config(file, arch, &cfg)?,
+        let encoder_cfg = match (&kolibri, &muse, file.metadata.get("general.architecture")) {
+            (None, None, Some(GgufValue::String(arch))) => parse_encoder_config(file, arch, &cfg)?,
             _ => None,
         };
         if encoder_cfg.is_some() && AttnImpl::from_env()? == AttnImpl::Legacy {
@@ -406,6 +467,8 @@ impl Model {
         let mut arena = if quant_dense {
             let layer_tensors: &[&str] = if kolibri.is_some() {
                 &KOLIBRI_MATMUL_TENSORS
+            } else if muse.is_some() {
+                &MUSE_MATMUL_TENSORS
             } else {
                 &[
                     "attn_q",
@@ -620,6 +683,45 @@ impl Model {
                         kc.expert_count,
                     ),
                 }))
+            } else if let Some(mc) = &muse {
+                if attn_bias.is_some() {
+                    return Err(crate::reflex_err!(
+                        UnsupportedArchitecture,
+                        "muse-glimmer layer {i} has Q/K/V biases, which its path doesn't apply"
+                    ));
+                }
+                let sliding = mc.sliding_layers[i];
+                let required = |w: Option<Weight>, name: &str| {
+                    w.ok_or_else(|| {
+                        crate::reflex_err!(Gguf, "missing weight 'blk.{i}.{name}.weight'")
+                    })
+                };
+                LayerWeights::Muse(Box::new(MuseLayerWeights {
+                    attn_norm,
+                    attn_q,
+                    attn_k,
+                    attn_v,
+                    attn_output,
+                    attn_q_norm: Some(required(attn_q_norm, "attn_q_norm")?),
+                    attn_k_norm: Some(required(attn_k_norm, "attn_k_norm")?),
+                    attn_gate: load_weight_kind(&format!("blk.{i}.attn_gate.weight"), true)?,
+                    post_attention_norm: load_weight_kind(
+                        &format!("blk.{i}.post_attention_norm.weight"),
+                        false,
+                    )?,
+                    ffn_norm,
+                    ffn_gate: load_weight_kind(&format!("blk.{i}.ffn_gate.weight"), true)?,
+                    ffn_up: load_weight_kind(&format!("blk.{i}.ffn_up.weight"), true)?,
+                    ffn_down: load_weight_kind(&format!("blk.{i}.ffn_down.weight"), true)?,
+                    post_ffw_norm: load_weight_kind(
+                        &format!("blk.{i}.post_ffw_norm.weight"),
+                        false,
+                    )?,
+                    attn_mode: AttnMode {
+                        rope: sliding,
+                        window: if sliding { mc.sliding_window } else { 0 },
+                    },
+                }))
             } else if expert_used_count.is_some() {
                 LayerWeights::Moe(MoeLayerWeights {
                     attn_norm,
@@ -676,6 +778,16 @@ impl Model {
         let token_embd_ms = t_embd.elapsed().as_secs_f64() * 1000.0;
 
         let output_norm = load_weight_kind("output_norm.weight", false)?;
+        let muse = match &muse {
+            Some(mc) => Some(MuseExtras {
+                ones: device
+                    .htod_sync_copy(&vec![1.0f32; cfg.hidden_size])
+                    .map_err(|e| crate::gpu_err!(e, "muse embedding-norm ones htod: {e}"))?,
+                logit_scale: mc.logit_scale,
+                softcap: mc.final_logit_softcap,
+            }),
+            None => None,
+        };
         let rope_ff = match rope_ff_kernels {
             Some((k, batch_k)) => Some(RopeFreqFactors {
                 factors: load_weight_kind(ROPE_FREQS, false)?,
@@ -752,6 +864,7 @@ impl Model {
             rope_norm_k: Some(rope_norm_k),
             rope_norm_batch_k: Some(rope_norm_batch_k),
             rope_ff,
+            muse,
             silu_k,
             gemv_k,
             gemv_f16_k,
@@ -819,8 +932,10 @@ impl Model {
     /// in place for the final residual add, returning it back to the
     /// caller -- the whole block stays device-resident end to end (Phase 2
     /// round 2), no host round-trip. `mode` turns RoPE off and/or sets a
-    /// sliding window (Kolibri-1); `post_norm`, when given, is applied to the
-    /// O-proj output before the residual add (Kolibri-1's sandwich norm).
+    /// sliding window (Kolibri-1, Muse Glimmer); `extras.gate` gates the
+    /// attention output before O-proj (Muse Glimmer), and `extras.post_norm`
+    /// is applied to the O-proj output before the residual add (the sandwich
+    /// norm of Kolibri-1 and Muse Glimmer).
     ///
     /// `residual_in` is the previous layer's FFN output, not yet added to
     /// `hidden`: the add happens here, fused with `attn_norm`
@@ -838,7 +953,7 @@ impl Model {
         attn_k_norm: &Option<Weight>,
         attn_bias: Option<&QkvBias>,
         mode: AttnMode,
-        post_norm: Option<&Weight>,
+        extras: AttnExtras<'_>,
         ffn_norm: &Weight,
         mut hidden: CudaSlice<f32>,
         residual_in: Option<CudaSlice<f32>>,
@@ -867,6 +982,10 @@ impl Model {
         let mut q = self.gemv(&normed, attn_q)?;
         let mut k = self.gemv(&normed, attn_k)?;
         let mut v = self.gemv(&normed, attn_v)?;
+        let gate = match extras.gate {
+            Some(g) => Some(self.gemv(&normed, g)?),
+            None => None,
+        };
         if let Some(b) = attn_bias {
             self.add_inplace(&mut q, b.q.f32()?)?;
             self.add_inplace(&mut k, b.k.f32()?)?;
@@ -943,7 +1062,7 @@ impl Model {
 
         let k_view = k_cache.view(0..seq_len * kv_stride);
         let v_view = v_cache.view(0..seq_len * kv_stride);
-        let attn_out = self.attention(
+        let mut attn_out = self.attention(
             &q,
             &k_view,
             &v_view,
@@ -953,9 +1072,12 @@ impl Model {
             seq_len,
             mode.window,
         )?;
+        if let Some(gate) = &gate {
+            self.sigmoid_gate_inplace(&mut attn_out, gate)?;
+        }
         let mut o_proj = self.gemv(&attn_out, attn_output)?;
-        if let Some(w) = post_norm {
-            o_proj = self.rmsnorm(&o_proj, w.f32()?, 1, cfg.hidden_size, cfg.rmsnorm_eps)?;
+        if let Some((w, eps)) = extras.post_norm {
+            o_proj = self.rmsnorm(&o_proj, w.f32()?, 1, cfg.hidden_size, eps)?;
         }
         let ffn_normed = self.residual_rmsnorm(
             &mut hidden,
@@ -986,7 +1108,7 @@ impl Model {
             &layer.attn_k_norm,
             layer.attn_bias.as_ref(),
             AttnMode::STANDARD,
-            None,
+            AttnExtras::default(),
             &layer.ffn_norm,
             hidden,
             residual_in,
@@ -1035,7 +1157,7 @@ impl Model {
             &layer.attn_k_norm,
             layer.attn_bias.as_ref(),
             AttnMode::STANDARD,
-            None,
+            AttnExtras::default(),
             &layer.ffn_norm,
             hidden,
             residual_in,
@@ -1257,7 +1379,10 @@ impl Model {
             &layer.attn_k_norm,
             None,
             layer.attn_mode,
-            Some(&layer.post_attention_norm),
+            AttnExtras {
+                gate: None,
+                post_norm: Some((&layer.post_attention_norm, self.cfg.rmsnorm_eps)),
+            },
             &layer.ffn_norm,
             hidden,
             residual_in,
@@ -1309,6 +1434,112 @@ impl Model {
         Ok((post_attn, ffn_out))
     }
 
+    /// Muse Glimmer decode step for one layer; see [`MuseLayerWeights`]. Returns
+    /// the FFN output after `post_ffw_norm`, not yet added (as every decode
+    /// layer does).
+    pub(super) fn forward_layer_muse(
+        &self,
+        layer: &MuseLayerWeights,
+        hidden: CudaSlice<f32>,
+        residual_in: Option<CudaSlice<f32>>,
+        position: usize,
+        k_cache: &mut KvBuf,
+        v_cache: &mut KvBuf,
+    ) -> Result<(CudaSlice<f32>, CudaSlice<f32>), ReflexError> {
+        let (post_attn, ffn_normed) = self.forward_attn_block(
+            &layer.attn_norm,
+            &layer.attn_q,
+            &layer.attn_k,
+            &layer.attn_v,
+            &layer.attn_output,
+            &layer.attn_q_norm,
+            &layer.attn_k_norm,
+            None,
+            layer.attn_mode,
+            AttnExtras {
+                gate: Some(&layer.attn_gate),
+                post_norm: Some((&layer.post_attention_norm, MUSE_POST_NORM_EPS)),
+            },
+            &layer.ffn_norm,
+            hidden,
+            residual_in,
+            position,
+            k_cache,
+            v_cache,
+        )?;
+
+        let cfg = &self.cfg;
+        let gate = self.gemv(&ffn_normed, &layer.ffn_gate)?;
+        let up = self.gemv(&ffn_normed, &layer.ffn_up)?;
+        let activated = self.silu_and_mul(&gate, &up, cfg.ffn_hidden_size)?;
+        let down = self.gemv(&activated, &layer.ffn_down)?;
+        let ffn_out = self.rmsnorm(
+            &down,
+            layer.post_ffw_norm.f32()?,
+            1,
+            cfg.hidden_size,
+            MUSE_POST_NORM_EPS,
+        )?;
+        Ok((post_attn, ffn_out))
+    }
+
+    /// Batched-prefill variant of [`Self::forward_layer_muse`].
+    pub(super) fn forward_layer_muse_batched(
+        &self,
+        layer: &MuseLayerWeights,
+        hidden: CudaSlice<f32>,
+        start_pos: usize,
+        rows: usize,
+        k_cache: &mut KvBuf,
+        v_cache: &mut KvBuf,
+    ) -> Result<CudaSlice<f32>, ReflexError> {
+        let mut post_attn = self.forward_attn_block_batched(
+            &layer.attn_norm,
+            &layer.attn_q,
+            &layer.attn_k,
+            &layer.attn_v,
+            &layer.attn_output,
+            &layer.attn_q_norm,
+            &layer.attn_k_norm,
+            None,
+            layer.attn_mode,
+            AttnExtras {
+                gate: Some(&layer.attn_gate),
+                post_norm: Some((&layer.post_attention_norm, MUSE_POST_NORM_EPS)),
+            },
+            hidden,
+            start_pos,
+            rows,
+            k_cache,
+            v_cache,
+        )?;
+
+        let cfg = &self.cfg;
+        let ffn_normed = self.rmsnorm(
+            &post_attn,
+            layer.ffn_norm.f32()?,
+            rows,
+            cfg.hidden_size,
+            cfg.rmsnorm_eps,
+        )?;
+        let gate = self.gemm(&ffn_normed, &layer.ffn_gate, rows)?;
+        let up = self.gemm(&ffn_normed, &layer.ffn_up, rows)?;
+        let activated = self.silu_and_mul(&gate, &up, rows * cfg.ffn_hidden_size)?;
+        let down = self.gemm(&activated, &layer.ffn_down, rows)?;
+        let kind = layer.attn_mode.profile_kind();
+        prof_mark(PrefillPhase::Ffn, kind)?;
+        let ffn_out = self.rmsnorm(
+            &down,
+            layer.post_ffw_norm.f32()?,
+            rows,
+            cfg.hidden_size,
+            MUSE_POST_NORM_EPS,
+        )?;
+        self.add_inplace(&mut post_attn, &ffn_out)?;
+        prof_mark(PrefillPhase::FfnTail, kind)?;
+        Ok(post_attn)
+    }
+
     /// One decode layer. Returns `hidden` and the layer's FFN output *not yet
     /// added* to it: pass that as the next layer's `residual_in`, which adds it
     /// inside its attention norm (one launch instead of two), and add the last
@@ -1332,6 +1563,9 @@ impl Model {
             LayerWeights::Kolibri(l) => {
                 self.forward_layer_kolibri(l, hidden, residual_in, position, k_cache, v_cache)
             }
+            LayerWeights::Muse(l) => {
+                self.forward_layer_muse(l, hidden, residual_in, position, k_cache, v_cache)
+            }
         }
     }
 
@@ -1354,7 +1588,7 @@ impl Model {
         attn_k_norm: &Option<Weight>,
         attn_bias: Option<&QkvBias>,
         mode: AttnMode,
-        post_norm: Option<&Weight>,
+        extras: AttnExtras<'_>,
         mut hidden: CudaSlice<f32>,
         start_pos: usize,
         rows: usize,
@@ -1374,6 +1608,10 @@ impl Model {
         let mut q = self.gemm(&normed, attn_q, rows)?;
         let mut k = self.gemm(&normed, attn_k, rows)?;
         let mut v = self.gemm(&normed, attn_v, rows)?;
+        let gate = match extras.gate {
+            Some(g) => Some(self.gemm(&normed, g, rows)?),
+            None => None,
+        };
         if let Some(b) = attn_bias {
             self.add_rows_inplace(&mut q, b.q.f32()?)?;
             self.add_rows_inplace(&mut k, b.k.f32()?)?;
@@ -1441,7 +1679,7 @@ impl Model {
 
         let k_view = k_cache.view(0..seq_len * kv_stride);
         let v_view = v_cache.view(0..seq_len * kv_stride);
-        let attn_out = self.attention_prefill(
+        let mut attn_out = self.attention_prefill(
             &q,
             &k_view,
             &v_view,
@@ -1453,9 +1691,12 @@ impl Model {
             mode.window,
         )?;
         prof_mark(PrefillPhase::Attention, kind)?;
+        if let Some(gate) = &gate {
+            self.sigmoid_gate_inplace(&mut attn_out, gate)?;
+        }
         let mut o_proj = self.gemm(&attn_out, attn_output, rows)?;
-        if let Some(w) = post_norm {
-            o_proj = self.rmsnorm(&o_proj, w.f32()?, rows, cfg.hidden_size, cfg.rmsnorm_eps)?;
+        if let Some((w, eps)) = extras.post_norm {
+            o_proj = self.rmsnorm(&o_proj, w.f32()?, rows, cfg.hidden_size, eps)?;
         }
         self.add_inplace(&mut hidden, &o_proj)?;
         prof_mark(PrefillPhase::OProj, kind)?;
@@ -1486,7 +1727,7 @@ impl Model {
             &layer.attn_k_norm,
             layer.attn_bias.as_ref(),
             AttnMode::STANDARD,
-            None,
+            AttnExtras::default(),
             hidden,
             start_pos,
             rows,
@@ -1611,7 +1852,7 @@ impl Model {
             &layer.attn_k_norm,
             layer.attn_bias.as_ref(),
             AttnMode::STANDARD,
-            None,
+            AttnExtras::default(),
             hidden,
             start_pos,
             rows,
@@ -1686,7 +1927,10 @@ impl Model {
             &layer.attn_k_norm,
             None,
             layer.attn_mode,
-            Some(&layer.post_attention_norm),
+            AttnExtras {
+                gate: None,
+                post_norm: Some((&layer.post_attention_norm, self.cfg.rmsnorm_eps)),
+            },
             hidden,
             start_pos,
             rows,
@@ -1780,6 +2024,9 @@ impl Model {
             }
             LayerWeights::Kolibri(l) => {
                 self.forward_layer_kolibri_batched(l, hidden, start_pos, rows, k_cache, v_cache)
+            }
+            LayerWeights::Muse(l) => {
+                self.forward_layer_muse_batched(l, hidden, start_pos, rows, k_cache, v_cache)
             }
         }
     }
@@ -2010,6 +2257,7 @@ impl Model {
             .device
             .htod_sync_copy(&host_embd)
             .map_err(|e| crate::gpu_err!(e, "embedding htod: {e}"))?;
+        hidden = self.embedding_norm(hidden, rows)?;
         prof_mark(PrefillPhase::Embed, LayerKind::Layer)?;
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
@@ -2150,6 +2398,7 @@ impl Model {
         )?;
         let first_tokens: Vec<u32> = resolved.iter().map(|ids| ids[0]).collect();
         let mut scores = self.gemv_gather_lm_head(&normed, &first_tokens)?;
+        self.finish_logits(&mut scores);
 
         // Multi-token candidates: teacher-forced continuation, reusing the
         // shared post-prompt KV headroom sequentially per candidate (safe
@@ -2170,11 +2419,33 @@ impl Model {
                     self.cfg.hidden_size,
                     self.cfg.rmsnorm_eps,
                 )?;
-                scores[i] += self.gemv_gather_lm_head(&normed_step, &[next])?[0];
+                let mut step = self.gemv_gather_lm_head(&normed_step, &[next])?;
+                self.finish_logits(&mut step);
+                scores[i] += step[0];
             }
         }
 
         Self::finish_system1_response(candidates, resolved, scores, temperature)
+    }
+
+    /// Muse Glimmer's weightless RMSNorm over `rows` embedding rows (eps
+    /// `rmsnorm_eps`, as llama.cpp's `build_norm(.., LLM_NORM_RMS, -1)`); the
+    /// input unchanged for every other model.
+    pub(super) fn embedding_norm(
+        &self,
+        hidden: CudaSlice<f32>,
+        rows: usize,
+    ) -> Result<CudaSlice<f32>, ReflexError> {
+        match &self.muse {
+            Some(m) => self.rmsnorm(
+                &hidden,
+                &m.ones,
+                rows,
+                self.cfg.hidden_size,
+                self.cfg.rmsnorm_eps,
+            ),
+            None => Ok(hidden),
+        }
     }
 
     /// Embeds `token_id` and runs it through every dense/MoE layer at
@@ -2187,10 +2458,11 @@ impl Model {
         k_caches: &mut [KvBuf],
         v_caches: &mut [KvBuf],
     ) -> Result<CudaSlice<f32>, ReflexError> {
-        let mut hidden = self
+        let hidden = self
             .device
             .htod_sync_copy(&self.token_embd.row(token_id)?)
             .map_err(|e| crate::gpu_err!(e, "embedding htod: {e}"))?;
+        let mut hidden = self.embedding_norm(hidden, 1)?;
         let mut residual = None;
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let (h, ffn_out) = self.forward_layer(
@@ -2232,6 +2504,12 @@ impl Model {
             return Err(crate::reflex_err!(
                 UnsupportedArchitecture,
                 "--export-kv is not supported for Gemma 4 models yet"
+            ));
+        }
+        if self.muse.is_some() {
+            return Err(crate::reflex_err!(
+                UnsupportedArchitecture,
+                "--export-kv is not supported for muse-glimmer models yet"
             ));
         }
         if self.granite.is_some() {

@@ -16,7 +16,7 @@
 use super::config::{
     is_encoder, parse_encoder_config, parse_gemma4_config, parse_granite_hybrid_config,
     parse_hybrid_layer_kinds, parse_hybrid_moe_config, parse_kolibri_config, parse_mla_config,
-    parse_model_config, Pooling,
+    parse_model_config, parse_muse_config, Pooling,
 };
 use crate::error::ReflexError;
 use crate::gguf::{GgufFile, GgufValue};
@@ -152,6 +152,18 @@ pub fn inspect(file: &GgufFile) -> Result<Report, ReflexError> {
             notes.push(format!(
                 "Kolibri-1 stacked experts ({layers} layers); REFLEX_QUANT_RESIDENT=1 and \
                  REFLEX_LAZY_EXPERTS=1 are supported"
+            ));
+        }
+        "muse-glimmer" => {
+            kind = "dense";
+            let (mc, layers) = parse_muse_config(file)?;
+            head_dim = mc.layer.head_dim;
+            let global = mc.sliding_layers.iter().filter(|&&s| !s).count();
+            notes.push(format!(
+                "Muse Glimmer: {layers} dense layers, {global} full-attention (no RoPE) and the \
+                 rest sliding-window ({}); text only. LoRA, KV cache files and an f16 KV cache \
+                 are not supported yet",
+                mc.sliding_window
             ));
         }
         _ => {

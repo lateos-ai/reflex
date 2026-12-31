@@ -174,6 +174,10 @@ mod mla_widening_tests;
 #[cfg(test)]
 mod moe_fixture_tests;
 #[cfg(test)]
+mod muse_config_tests;
+#[cfg(test)]
+mod muse_forward_tests;
+#[cfg(test)]
 mod prefill_batching_tests;
 #[cfg(test)]
 mod quant_mma_tests;
@@ -189,6 +193,31 @@ mod rope_freqs_tests;
 mod rope_type_tests;
 #[cfg(test)]
 mod system1_tests;
+
+/// What Muse Glimmer (`muse-glimmer`) adds around the dense path's layers:
+/// the weightless RMSNorm on embedding rows, and the scale and soft-cap on
+/// the LM head's output. See `Model::muse` and docs/design/muse-glimmer.md.
+struct MuseExtras {
+    /// `hidden_size` ones: the embedding norm is `Self::rmsnorm` with this
+    /// as the weight (`x * 1.0` is exact, so no weightless kernel is needed).
+    ones: CudaSlice<f32>,
+    /// `logit_scale`, applied to every logit before the soft-cap.
+    logit_scale: f32,
+    /// `final_logit_softcapping`, or `None`.
+    softcap: Option<f32>,
+}
+
+impl MuseExtras {
+    /// One logit through llama.cpp's op order: `x * scale`, then
+    /// `x * (1 / cap)`, `tanh`, `x * cap`.
+    fn finish_logit(&self, x: f32) -> f32 {
+        let x = x * self.logit_scale;
+        match self.softcap {
+            Some(cap) => (x * (1.0 / cap)).tanh() * cap,
+            None => x,
+        }
+    }
+}
 
 /// `rope_freqs.weight` on the device plus `rope_norm_ff_kernel`/
 /// `rope_norm_ff_batch_kernel` (`kernels_cuda/rope.cu`), see `Model::rope_ff`.
@@ -238,6 +267,9 @@ pub struct Model {
     /// [`RopeType::Norm`] rotation through `Self::rope_at`/`Self::rope_batch`
     /// divides its frequencies by these factors.
     rope_ff: Option<RopeFreqFactors>,
+    /// Muse Glimmer's embedding norm and logit scale/soft-cap; `None` for
+    /// every other model. Its layers are `LayerWeights::Muse`.
+    muse: Option<MuseExtras>,
     silu_k: AotKernel,
     gemv_k: AotKernel,
     /// `gemv_k` for an f16 weight matrix (`gemv_f16_kernel`, same module).
@@ -635,6 +667,11 @@ impl Model {
         if self.gemma4.is_some() {
             return Err(ReflexError::Lora(
                 "--lora is not supported for Gemma 4 models yet".to_string(),
+            ));
+        }
+        if self.muse.is_some() {
+            return Err(ReflexError::Lora(
+                "--lora is not supported for muse-glimmer models yet".to_string(),
             ));
         }
         if self.granite.is_some() {
@@ -1262,9 +1299,24 @@ impl Model {
     ) -> Result<Vec<f32>, ReflexError> {
         let normed = self.rmsnorm(hidden, self.output_norm.f32()?, 1, hidden_size, eps)?;
         let logits_dev = self.gemv(&normed, self.lm_head_resident()?)?;
-        self.device
+        let mut logits = self
+            .device
             .dtoh_sync_copy(&logits_dev)
-            .map_err(|e| crate::gpu_err!(e, "logits dtoh: {e}"))
+            .map_err(|e| crate::gpu_err!(e, "logits dtoh: {e}"))?;
+        self.finish_logits(&mut logits);
+        Ok(logits)
+    }
+
+    /// Applies the architecture's transform on raw LM-head outputs, in place:
+    /// Muse Glimmer's scale and soft-cap ([`MuseExtras::finish_logit`]); a
+    /// no-op for every other model on this path. Every logit the dense path
+    /// hands out (full vocab or gathered candidate rows) goes through it.
+    pub(super) fn finish_logits(&self, logits: &mut [f32]) {
+        if let Some(m) = &self.muse {
+            for l in logits {
+                *l = m.finish_logit(*l);
+            }
+        }
     }
 
     /// Forces the LM head fully device-resident, on-device-dequantizing

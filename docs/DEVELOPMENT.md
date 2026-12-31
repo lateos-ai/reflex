@@ -415,6 +415,23 @@ in `test-data/` locally:
   `scripts/gguf_tokenizer_only.py --keep-tensor-table`. It backs the host-only
   `rope_freqs.weight` tests in `src/model/rope_freqs_tests.rs` (Llama 3.1+ RoPE
   frequency factors). Those tests skip if the file is missing.
+- `test-data/tiny-muse-f32.gguf` (and a `Q4_K_M` copy, `tiny-muse-q4km.gguf`) is a
+  synthetic `muse-glimmer` model: 8 layers in the real `[sliding x3, global]` pattern,
+  hidden 256, 8 query and 2 KV heads of 64, a 32-token window, logit scale 0.5, soft-cap
+  2.0 and the real 202,048-token Muse tokenizer. Built from a random
+  `MuseGlimmerForConditionalGeneration` checkpoint through llama.cpp `2bbde6c`'s
+  unmodified `convert_hf_to_gguf.py --outtype f32`. Dropping the attention gate, the
+  sliding pattern, the window, the q-scale or either post norm changes llama.cpp's
+  greedy output; the logit scale and soft-cap are checked through System1's logit sums.
+  It backs `src/model/muse_forward_tests.rs`; run those tests one at a time (`--exact`).
+  Builder, ablation script, the `ref.cpp` reference tool and the `LLAMA_NO_Q8` patch for
+  `2bbde6c`: `test-data/tiny-muse-src.tar.gz`.
+- `test-data/muse-glimmer-1.5-30b-ud-q4kxl-header.gguf` is the real header (metadata and
+  tensor table) of unsloth's `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`, for the config tests
+  in `src/model/muse_config_tests.rs`. `muse-glimmer-llama4-tokenizer.gguf` and
+  `muse-glimmer-inkling2-tokenizer.gguf` are tokenizer-only files (bartowski's and
+  unsloth's conversions) for the `llama4` and `inkling2` pre-type tests. Sources:
+  [design/muse-glimmer.md](design/muse-glimmer.md).
 - `test-data/tinyllama-1.1b-chat-tokenizer.gguf` and `qwen3-0.6b-tokenizer.gguf` are
   tokenizer-only files (`scripts/gguf_tokenizer_only.py`) for the continuation-encoding
   tests in `src/tokenizer.rs` and the `json_schema` mask tests in
