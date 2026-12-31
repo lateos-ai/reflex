@@ -52,7 +52,7 @@ pub enum RopeType {
 /// Nemotron-3.5-Embed encoders built on it) is in its NORM group.
 pub(super) fn rope_type_for(architecture: &str) -> RopeType {
     match architecture {
-        "llama" | "mistral" | "mixtral" | "mistral3" => RopeType::Norm,
+        "llama" | "mistral" | "mixtral" | "mistral3" | "muse-glimmer" => RopeType::Norm,
         "kolibri1" | "qwen2" => RopeType::Neox,
         _ => RopeType::Neox,
     }
@@ -203,6 +203,17 @@ pub fn parse_model_config(
         return Err(crate::reflex_err!(
             UnsupportedArchitecture,
             "'kolibri1' has its own config (parse_kolibri_config), not the generic dense/MoE one"
+        ));
+    }
+
+    // `muse-glimmer` has every tensor the generic dense path reads, so without
+    // this check it would load and silently skip the attention gate, both post
+    // norms, the embedding norm, the logit scale and the sliding-window/NoPE
+    // pattern.
+    if architecture == "muse-glimmer" {
+        return Err(crate::reflex_err!(
+            UnsupportedArchitecture,
+            "'muse-glimmer' has its own config (parse_muse_config), not the generic dense one"
         ));
     }
 
@@ -1370,38 +1381,7 @@ pub(super) fn parse_kolibri_config(file: &GgufFile) -> Result<(KolibriConfig, us
             key("attention.sliding_window")
         ));
     }
-    let pattern_key = key("attention.sliding_window_pattern");
-    let sliding_layers: Vec<bool> = match file.metadata.get(&pattern_key) {
-        Some(GgufValue::Array(items)) if items.len() == block_count => items
-            .iter()
-            .map(|v| match v {
-                GgufValue::Bool(b) => Ok(*b),
-                other => Err(crate::reflex_err!(
-                    Gguf,
-                    "{pattern_key} has non-boolean entry {other:?}"
-                )),
-            })
-            .collect::<Result<_, _>>()?,
-        Some(GgufValue::Array(items)) => {
-            return Err(crate::reflex_err!(
-                Gguf,
-                "{pattern_key} has {} entries but block_count is {block_count}",
-                items.len()
-            ))
-        }
-        Some(other) => {
-            return Err(crate::reflex_err!(
-                Gguf,
-                "{pattern_key} must be a per-layer bool array, got {other:?}"
-            ))
-        }
-        None => {
-            return Err(crate::reflex_err!(
-                Gguf,
-                "missing {pattern_key} metadata key"
-            ))
-        }
-    };
+    let sliding_layers = sliding_window_pattern(file, architecture, block_count)?;
 
     let normalize_top_k = matches!(
         file.metadata.get(&key("expert_weights_norm")),
@@ -1447,6 +1427,223 @@ pub(super) fn parse_kolibri_config(file: &GgufFile) -> Result<(KolibriConfig, us
             normalize_top_k,
             sliding_window,
             sliding_layers,
+        },
+        block_count,
+    ))
+}
+
+/// `{architecture}.attention.sliding_window_pattern` as one bool per layer
+/// (`true` = sliding-window layer with RoPE, `false` = full attention, no
+/// positional encoding). Required: llama.cpp falls back to a fixed period
+/// when the key is missing, and a wrong guess gives wrong output, not an error.
+fn sliding_window_pattern(
+    file: &GgufFile,
+    architecture: &str,
+    block_count: usize,
+) -> Result<Vec<bool>, ReflexError> {
+    let pattern_key = format!("{architecture}.attention.sliding_window_pattern");
+    match file.metadata.get(&pattern_key) {
+        Some(GgufValue::Array(items)) if items.len() == block_count => items
+            .iter()
+            .map(|v| match v {
+                GgufValue::Bool(b) => Ok(*b),
+                other => Err(crate::reflex_err!(
+                    Gguf,
+                    "{pattern_key} has non-boolean entry {other:?}"
+                )),
+            })
+            .collect(),
+        Some(GgufValue::Array(items)) => Err(crate::reflex_err!(
+            Gguf,
+            "{pattern_key} has {} entries but block_count is {block_count}",
+            items.len()
+        )),
+        Some(other) => Err(crate::reflex_err!(
+            Gguf,
+            "{pattern_key} must be a per-layer bool array, got {other:?}"
+        )),
+        None => Err(crate::reflex_err!(
+            Gguf,
+            "missing {pattern_key} metadata key"
+        )),
+    }
+}
+
+/// Epsilon of Muse Glimmer's two post norms (`post_attention_norm`,
+/// `post_ffw_norm`): hardcoded to 1e-8 in llama.cpp's graph, separate from
+/// `attention.layer_norm_rms_epsilon` (1e-5), which every other norm uses.
+pub(super) const MUSE_POST_NORM_EPS: f32 = 1e-8;
+
+/// Meta's Muse Glimmer 1.5 (`muse-glimmer`), read by [`parse_muse_config`].
+/// A dense SwiGLU model with Kolibri-1's attention layout (sliding-window
+/// layers with RoPE, full-attention layers with none, sandwich norms) plus an
+/// attention output gate, a weightless embedding norm and a scaled, soft-capped
+/// LM head. Conventions: docs/design/muse-glimmer.md.
+pub(super) struct MuseConfig {
+    /// `rotary_dim == head_dim`, `rope_type` is `Norm`, and `rope_base`
+    /// applies to the sliding layers (the only ones with RoPE).
+    pub(super) layer: LayerConfig,
+    /// Query `i` sees key `j` iff `i - j < sliding_window` on sliding layers.
+    pub(super) sliding_window: usize,
+    /// One entry per layer, see [`sliding_window_pattern`].
+    pub(super) sliding_layers: Vec<bool>,
+    /// `logit_scale`: the LM head's output is multiplied by it before the
+    /// soft-cap.
+    pub(super) logit_scale: f32,
+    /// `final_logit_softcapping`: `cap * tanh(logits / cap)`, or `None`.
+    pub(super) final_logit_softcap: Option<f32>,
+}
+
+/// Reads `file`'s [`MuseConfig`] and layer count, refusing what llama.cpp's
+/// `muse-glimmer` graph doesn't have or what the plan doesn't cover yet: RoPE
+/// scaling (`rope.scaling.type`, `rope_freqs.weight`), MTP layers, biases,
+/// `value_length != key_length`, a missing sliding-window pattern, and tensor
+/// shapes that disagree with the metadata.
+pub(super) fn parse_muse_config(file: &GgufFile) -> Result<(MuseConfig, usize), ReflexError> {
+    let architecture = "muse-glimmer";
+    let key = |suffix: &str| format!("{architecture}.{suffix}");
+    let required = |suffix: &str| {
+        u64_meta(file, &key(suffix))
+            .map(|n| n as usize)
+            .ok_or_else(|| crate::reflex_err!(Gguf, "missing {} metadata key", key(suffix)))
+    };
+
+    let block_count = required("block_count")?;
+    let hidden_size = required("embedding_length")?;
+    let ffn_hidden_size = required("feed_forward_length")?;
+    let num_q_heads = required("attention.head_count")?;
+    let num_kv_heads = required("attention.head_count_kv")?;
+    if num_q_heads == 0 || num_kv_heads == 0 || num_q_heads % num_kv_heads != 0 {
+        return Err(crate::reflex_err!(
+            Gguf,
+            "{} ({num_q_heads}) must be a nonzero multiple of {} ({num_kv_heads})",
+            key("attention.head_count"),
+            key("attention.head_count_kv")
+        ));
+    }
+    let head_dim = required("attention.key_length")?;
+    let value_length = required("attention.value_length")?;
+    if value_length != head_dim {
+        return Err(crate::reflex_err!(
+            UnsupportedArchitecture,
+            "{} ({value_length}) != {} ({head_dim}) is not supported",
+            key("attention.value_length"),
+            key("attention.key_length")
+        ));
+    }
+
+    if let Some(scaling) = file
+        .metadata
+        .get(&key("rope.scaling.type"))
+        .and_then(GgufValue::as_str)
+    {
+        if scaling != "none" {
+            return Err(crate::reflex_err!(
+                UnsupportedArchitecture,
+                "{} = {scaling:?} is not supported (Muse Glimmer uses unscaled RoPE)",
+                key("rope.scaling.type")
+            ));
+        }
+    }
+    if let Some(n) = u64_meta(file, &key("nextn_predict_layers")).filter(|&n| n > 0) {
+        return Err(crate::reflex_err!(
+            UnsupportedArchitecture,
+            "{} = {n}: MTP layers are not supported",
+            key("nextn_predict_layers")
+        ));
+    }
+
+    let kv_dim = num_kv_heads * head_dim;
+    let q_dim = num_q_heads * head_dim;
+    for (name, want) in [
+        ("blk.0.attn_q.weight", [hidden_size, q_dim]),
+        ("blk.0.attn_k.weight", [hidden_size, kv_dim]),
+        ("blk.0.attn_v.weight", [hidden_size, kv_dim]),
+        ("blk.0.attn_gate.weight", [hidden_size, q_dim]),
+        ("blk.0.attn_output.weight", [q_dim, hidden_size]),
+        ("blk.0.ffn_gate.weight", [hidden_size, ffn_hidden_size]),
+        ("blk.0.ffn_up.weight", [hidden_size, ffn_hidden_size]),
+        ("blk.0.ffn_down.weight", [ffn_hidden_size, hidden_size]),
+        ("blk.0.attn_q_norm.weight", [head_dim, 1]),
+        ("blk.0.attn_k_norm.weight", [head_dim, 1]),
+        ("blk.0.post_attention_norm.weight", [hidden_size, 1]),
+        ("blk.0.post_ffw_norm.weight", [hidden_size, 1]),
+    ] {
+        let info = file
+            .tensor_info(name)
+            .ok_or_else(|| crate::reflex_err!(Gguf, "missing {name} tensor"))?;
+        let shape: Vec<usize> = info.shape.iter().map(|&n| n as usize).collect();
+        let got = [shape[0], shape.get(1).copied().unwrap_or(1)];
+        if got != want {
+            return Err(crate::reflex_err!(
+                Gguf,
+                "{name} has shape {shape:?}, but the metadata implies {want:?}"
+            ));
+        }
+    }
+    for name in [
+        "rope_freqs.weight",
+        "blk.0.attn_q.bias",
+        "blk.0.attn_k.bias",
+        "blk.0.attn_v.bias",
+        "blk.0.attn_output.bias",
+        "blk.0.attn_qkv.weight",
+        "output.bias",
+    ] {
+        if file.tensor_info(name).is_some() {
+            return Err(crate::reflex_err!(
+                UnsupportedArchitecture,
+                "{name} is not part of llama.cpp's muse-glimmer graph and is not supported"
+            ));
+        }
+    }
+
+    let sliding_window = required("attention.sliding_window")?;
+    if sliding_window == 0 {
+        return Err(crate::reflex_err!(
+            Gguf,
+            "{} must be > 0",
+            key("attention.sliding_window")
+        ));
+    }
+    let sliding_layers = sliding_window_pattern(file, architecture, block_count)?;
+
+    let logit_scale = f32_meta(file, &key("logit_scale"))
+        .ok_or_else(|| crate::reflex_err!(Gguf, "missing {} metadata key", key("logit_scale")))?;
+    let final_logit_softcap = f32_meta(file, &key("final_logit_softcapping")).filter(|&c| c != 0.0);
+    // llama.cpp gives sliding layers `rope.freq_base_swa` when present; global
+    // layers have no RoPE at all.
+    let rope_base = f32_meta(file, &key("rope.freq_base_swa"))
+        .or_else(|| f32_meta(file, &key("rope.freq_base")))
+        .ok_or_else(|| {
+            crate::reflex_err!(Gguf, "missing {} metadata key", key("rope.freq_base"))
+        })?;
+    let rmsnorm_eps =
+        f32_meta(file, &key("attention.layer_norm_rms_epsilon")).ok_or_else(|| {
+            crate::reflex_err!(
+                Gguf,
+                "missing {} metadata key",
+                key("attention.layer_norm_rms_epsilon")
+            )
+        })?;
+
+    Ok((
+        MuseConfig {
+            layer: LayerConfig {
+                hidden_size,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                rotary_dim: head_dim,
+                ffn_hidden_size,
+                rope_base,
+                rmsnorm_eps,
+                rope_type: rope_type_for(architecture),
+            },
+            sliding_window,
+            sliding_layers,
+            logit_scale,
+            final_logit_softcap,
         },
         block_count,
     ))

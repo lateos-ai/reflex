@@ -86,6 +86,7 @@ requirement() {
     *::kolibri1_q4km_fixture_generates|model::kolibri_config_tests::kolibri1_*|model::quant_resident_tests::kolibri1_*) echo "|test-data/tiny-kolibri1.gguf|fixture missing" ;;
     # kolibri1_batched_prefill_matches_sequential opens tiny-kolibri1.gguf as well.
     model::kolibri_forward_tests::*) echo "|test-data/tiny-kolibri1-f32.gguf|fixture missing" ;;
+    model::muse_forward_tests::*) echo "|test-data/tiny-muse-f32.gguf|fixture missing (test-data/tiny-muse-src.tar.gz)" ;;
     *) echo "$DENSE_GGUF|$DENSE_GGUF|DENSE_GGUF path does not exist" ;;
   esac
 }

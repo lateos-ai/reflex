@@ -363,6 +363,17 @@ pub enum PreType {
     /// llama.cpp to TEKKEN on its collapsed text, where every non-ASCII letter
     /// counts as both cases.
     Tekken,
+    /// `LLAMA_VOCAB_PRE_TYPE_GPT4O` as llama.cpp maps `llama4` (Muse Glimmer
+    /// 1.5, bartowski conversions): the o200k regex, which is Tekken's word
+    /// alternatives plus an optional `(?i:'s|'t|'re|'ve|'m|'ll|'d)` suffix,
+    /// digit runs grouped up to three, and the same punctuation and
+    /// whitespace alternatives ([`o200k_match`]). Merges are not ignored.
+    Gpt4o,
+    /// The same split as `inkling2` (Muse Glimmer 1.5, unsloth conversions):
+    /// llama.cpp maps it to `LLAMA_VOCAB_PRE_TYPE_GPT4O` with `ignore_merges`.
+    /// It also nulls the default BOS id, but the GGUF's `bos_token_id` key
+    /// is read afterwards and wins, so `add_bos_token` still decides.
+    Inkling2,
 }
 
 impl PreType {
@@ -399,6 +410,11 @@ impl PreType {
         ("tekken", PreType::Tekken),
         ("pixtral", PreType::Tekken),
         ("nemotron-3.5-embed", PreType::Tekken),
+        // Muse Glimmer 1.5 (`muse-glimmer`): bartowski's conversion says
+        // `llama4`, unsloth's `inkling2`. Both are GPT4O in llama.cpp, and
+        // they differ only in `ignore_merges`.
+        ("llama4", PreType::Gpt4o),
+        ("inkling2", PreType::Inkling2),
     ];
 
     /// Whether llama.cpp sets `special_bos_id = LLAMA_TOKEN_NULL` for this
@@ -439,9 +455,10 @@ impl PreType {
     /// llama.cpp's `ignore_merges` for this pre type (set in
     /// `llama_vocab::impl::load` at `79e2e74`): when a whole pre-token is a
     /// vocab entry, emit it directly instead of BPE-merging it. LLAMA3 and
-    /// Tekken set it (Tekken's `tokenizer.json` has `"ignore_merges": true`).
+    /// Tekken set it (Tekken's `tokenizer.json` has `"ignore_merges": true`),
+    /// and so does `inkling2` (llama.cpp `d2bceda3`).
     fn ignore_merges(self) -> bool {
-        matches!(self, PreType::Llama3 | PreType::Tekken)
+        matches!(self, PreType::Llama3 | PreType::Tekken | PreType::Inkling2)
     }
 }
 
@@ -1638,6 +1655,9 @@ fn pretokenize(pre_type: PreType, chars: &[char]) -> Vec<(usize, usize)> {
             split_stl(chars, &pieces, deepseek3_main_match)
         }
         PreType::Tekken => split_stl(chars, &whole, tekken_match),
+        PreType::Gpt4o | PreType::Inkling2 => {
+            split_stl(chars, &whole, |c, e, p| o200k_match(c, e, p, true, 3))
+        }
     }
 }
 
@@ -2033,6 +2053,42 @@ fn deepseek3_main_match(chars: &[char], end: usize, pos: usize) -> Option<usize>
 /// letters (`Lt`, e.g. `ǅ`) and modifier letters with the `Other_Lowercase`
 /// property.
 fn tekken_match(chars: &[char], end: usize, pos: usize) -> Option<usize> {
+    o200k_match(chars, end, pos, false, 1)
+}
+
+/// The o200k regex family: Tekken's alternatives ([`tekken_match`]) with two
+/// switches. `contractions` appends `(?i:'s|'t|'re|'ve|'m|'ll|'d)?` to both
+/// word alternatives, and `digits` is the longest digit run per piece
+/// (`\p{N}{1,digits}`). GPT4O (`llama4`, `inkling2`) is `(true, 3)` and
+/// Tekken is `(false, 1)`:
+///
+/// ```text
+/// gpt4o: <word1>(?i:'s|..)?|<word2>(?i:'s|..)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+/// ```
+///
+/// The suffix can't change where a word ends (`'` is in neither case class),
+/// so trying it once after the word matches is the same as the regex's
+/// greedy `?`. It matches ASCII case-insensitively, as in
+/// [`llama3_family_step`].
+fn o200k_match(
+    chars: &[char],
+    end: usize,
+    pos: usize,
+    contractions: bool,
+    digits: usize,
+) -> Option<usize> {
+    let with_suffix = |m: usize| -> usize {
+        if !contractions || cpt_at(chars, end, m) != Some('\'') {
+            return m;
+        }
+        let a = cpt_at(chars, end, m + 1).map(|c| c.to_ascii_lowercase());
+        let b = cpt_at(chars, end, m + 2).map(|c| c.to_ascii_lowercase());
+        match (a, b) {
+            (Some('r'), Some('e')) | (Some('v'), Some('e')) | (Some('l'), Some('l')) => m + 3,
+            (Some('s' | 't' | 'm' | 'd'), _) => m + 2,
+            _ => m,
+        }
+    };
     let upper = |c: char| {
         let f = CptFlags::of(c);
         f.is_accent_mark() || (f.is_letter() && !c.is_lowercase())
@@ -2064,22 +2120,26 @@ fn tekken_match(chars: &[char], end: usize, pos: usize) -> Option<usize> {
     // 1. With the optional leading codepoint first (greedy), then without.
     if lead_ok && pos + 1 < end {
         if let Some(m) = upper_then_lower(pos + 1) {
-            return Some(m);
+            return Some(with_suffix(m));
         }
     }
     if let Some(m) = upper_then_lower(pos) {
-        return Some(m);
+        return Some(with_suffix(m));
     }
     // 2.
     if lead_ok && pos + 1 < end && upper(chars[pos + 1]) {
-        return Some(run(run(pos + 1, &upper), &lower));
+        return Some(with_suffix(run(run(pos + 1, &upper), &lower)));
     }
     if upper(c) {
-        return Some(run(run(pos, &upper), &lower));
+        return Some(with_suffix(run(run(pos, &upper), &lower)));
     }
     // 3.
     if f.is_number() {
-        return Some(pos + 1);
+        let mut j = pos + 1;
+        while j < end && j - pos < digits && CptFlags::of(chars[j]).is_number() {
+            j += 1;
+        }
+        return Some(j);
     }
     // 4.
     let other = |c: char| {
@@ -2576,6 +2636,301 @@ mod tests {
             .into_iter()
             .map(|(start, end)| chars[start..end].iter().collect())
             .collect()
+    }
+
+    /// [`pretokenize`] on `text` as strings, checking the pieces tile it.
+    fn pretokenize_pieces(pre: PreType, text: &str) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let ranges = pretokenize(pre, &chars);
+        let mut pos = 0;
+        for &(start, end) in &ranges {
+            assert!(start == pos && end > start, "pieces must tile the text");
+            pos = end;
+        }
+        assert_eq!(pos, chars.len(), "pieces must cover the whole text");
+        ranges
+            .into_iter()
+            .map(|(start, end)| chars[start..end].iter().collect())
+            .collect()
+    }
+
+    /// The GPT4O split (`llama4`/`inkling2`, [`o200k_match`] with
+    /// `(true, 3)`) against HF `tokenizers`' `Split` pre-tokenizer on the o200k
+    /// regex string from llama.cpp's `LLAMA_VOCAB_PRE_TYPE_GPT4O` comment
+    /// (tokenizers 0.23.2, `behavior="isolated"`): contractions, digit groups,
+    /// case splits, CJK, Hangul, Cyrillic, Arabic, emoji, `/` after
+    /// punctuation and whitespace runs.
+    #[test]
+    fn test_gpt4o_pretokenize_matches_hf_tokenizers_o200k_regex() {
+        let cases: &[(&str, &[&str])] = &[
+            ("Hello world", &["Hello", " world"]),
+            (
+                "I'm here, you're there, we'll see; he'd've",
+                &[
+                    "I'm", " here", ",", " you're", " there", ",", " we'll", " see", ";", " he'd",
+                    "'ve",
+                ],
+            ),
+            (
+                "DON'T STOP 'TIL IT'S DONE",
+                &["DON'T", " STOP", " '", "TIL", " IT'S", " DONE"],
+            ),
+            (
+                "It's 12345678 dollars and 3.14159 cents",
+                &[
+                    "It's", " ", "123", "456", "78", " dollars", " and", " ", "3", ".", "141",
+                    "59", " cents",
+                ],
+            ),
+            (
+                "HTTPServer parseJSONData XMLHttpRequest",
+                &["HTTPServer", " parse", "JSONData", " XMLHttp", "Request"],
+            ),
+            (
+                "  leading and   multiple   spaces  ",
+                &[
+                    " ",
+                    " leading",
+                    " and",
+                    "  ",
+                    " multiple",
+                    "  ",
+                    " spaces",
+                    "  ",
+                ],
+            ),
+            (
+                "line1\nline2\r\n\r\nline3\n\n",
+                &[
+                    "line", "1", "\n", "line", "2", "\r\n\r\n", "line", "3", "\n\n",
+                ],
+            ),
+            (
+                "path/to/file.rs // comment\n/usr/bin/",
+                &[
+                    "path", "/to", "/file", ".rs", " //", " comment", "\n", "/usr", "/bin", "/",
+                ],
+            ),
+            (
+                "fn main() { println!(\"{}\", x); }",
+                &[
+                    "fn",
+                    " main",
+                    "()",
+                    " {",
+                    " println",
+                    "!(\"{}\",",
+                    " x",
+                    ");",
+                    " }",
+                ],
+            ),
+            (
+                "naïve café résumé Ünïcödé",
+                &["naïve", " café", " résumé", " Ünïcödé"],
+            ),
+            ("日本語のテキストと漢字", &["日本語のテキストと漢字"]),
+            ("한국어 문장입니다", &["한국어", " 문장입니다"]),
+            (
+                "Привет, Мир! ПРИВЕТ мир",
+                &["Привет", ",", " Мир", "!", " ПРИВЕТ", " мир"],
+            ),
+            ("مرحبا بالعالم", &["مرحبا", " بالعالم"]),
+            (
+                "emoji 😀👍🏽 and symbols ©®™",
+                &["emoji", " 😀👍🏽", " and", " symbols", " ©®™"],
+            ),
+            (
+                "tab\there\tand\u{a0}nbsp",
+                &["tab", "\there", "\tand", "\u{a0}nbsp"],
+            ),
+            (
+                "'s at start and 'S 'LL 'Re",
+                &[
+                    "'s", " at", " start", " and", " '", "S", " '", "LL", " '", "Re",
+                ],
+            ),
+            (
+                "x'sy O'Neil rock'n'roll",
+                &["x's", "y", " O", "'Neil", " rock", "'n", "'roll"],
+            ),
+            (
+                "١٢٣٤ ٥٦ digits and ²³ superscripts",
+                &[
+                    "١٢٣",
+                    "٤",
+                    " ",
+                    "٥٦",
+                    " digits",
+                    " and",
+                    " ",
+                    "²³",
+                    " superscripts",
+                ],
+            ),
+            ("ǅungla Ǆ titlecase", &["ǅungla", " Ǆ", " titlecase"]),
+            ("über-Straße MASSE", &["über", "-Straße", " MASSE"]),
+            (
+                "a1b22c333d4444",
+                &["a", "1", "b", "22", "c", "333", "d", "444", "4"],
+            ),
+            ("...!!!???", &["...!!!???"]),
+            (" ' ''s", &[" '", " ''", "s"]),
+            (
+                "CamelCaseWordsHere andTHENlower",
+                &["Camel", "Case", "Words", "Here", " and", "THENlower"],
+            ),
+        ];
+        for pre in [PreType::Gpt4o, PreType::Inkling2] {
+            for &(text, want) in cases {
+                assert_eq!(pretokenize_pieces(pre, text), want, "{pre:?} on {text:?}");
+            }
+        }
+    }
+
+    /// Tekken is the same matcher with no contraction suffix and one digit
+    /// per piece.
+    #[test]
+    fn test_tekken_pretokenize_keeps_one_digit_and_no_contraction_suffix() {
+        assert_eq!(
+            pretokenize_pieces(PreType::Tekken, "I'm 123"),
+            ["I", "'m", " ", "1", "2", "3"]
+        );
+        assert_eq!(
+            pretokenize_pieces(PreType::Gpt4o, "I'm 123"),
+            ["I'm", " ", "123"]
+        );
+    }
+
+    /// `llama-tokenize --ids` from llama.cpp `2bbde6c` (with BOS) on the Muse
+    /// Glimmer fixture's vocab (`pre = llama4`, the real 202,048-token
+    /// tokenizer through `convert_hf_to_gguf.py`), against both real
+    /// tokenizer files: `llama4` (merges on) and `inkling2` (merges ignored)
+    /// agree on these strings.
+    #[test]
+    fn test_muse_glimmer_encode_matches_llama_tokenize_if_fixture_present() {
+        let golden: [(&str, &[u32]); 5] = [
+            ("Hello world", &[200000, 19873, 3817]),
+            (
+                "don't I'LL we've they'RE it's YOU'D",
+                &[
+                    200000, 127161, 5384, 10962, 35645, 1451, 19, 1109, 5749, 39721, 80984,
+                ],
+            ),
+            (
+                "12345 3.14159 1234567890",
+                &[
+                    200000, 7235, 2127, 220, 31, 26, 13944, 3933, 220, 7235, 19596, 30054, 28,
+                ],
+            ),
+            (
+                "Hello world! 你好，世界。日本語のテキスト",
+                &[
+                    200000, 19873, 3817, 13, 52131, 4219, 586, 14287, 693, 21764, 16728, 1169,
+                    169866,
+                ],
+            ),
+            (
+                "x = foo(bar, 42);",
+                &[200000, 100, 319, 31360, 119008, 24, 220, 3763, 2068],
+            ),
+        ];
+        for name in [
+            "muse-glimmer-llama4-tokenizer.gguf",
+            "muse-glimmer-inkling2-tokenizer.gguf",
+        ] {
+            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("test-data")
+                .join(name);
+            if !path.exists() {
+                eprintln!("Skipping {name}: not present");
+                continue;
+            }
+            let file = GgufFile::open(&path).expect("open Muse Glimmer tokenizer GGUF");
+            let tok = Tokenizer::from_gguf(&file).expect("Tokenizer::from_gguf");
+            for (text, want) in golden {
+                let mut got = vec![tok.prompt_bos().expect("BOS")];
+                got.extend(tok.encode_no_special(text).expect("encode"));
+                assert_eq!(got, want, "{name} on {text:?}");
+            }
+        }
+    }
+
+    /// Muse Glimmer 1.5's two conversions, through
+    /// `scripts/gguf_tokenizer_only.py`: `test-data/muse-glimmer-llama4-tokenizer.gguf`
+    /// (bartowski `Q4_K_M`, `pre = llama4`) and
+    /// `test-data/muse-glimmer-inkling2-tokenizer.gguf` (unsloth `UD-Q4_K_XL`,
+    /// `pre = inkling2`). Both must give HF `tokenizers`' ids on Meta's own
+    /// `tokenizer.json` (the o200k regex with `ignore_merges: true`), and both
+    /// prepend BOS 200000 (`<|begin_of_text|>`), as HF's post-processor does.
+    #[test]
+    fn test_muse_glimmer_encode_matches_hf_tokenizers_if_fixture_present() {
+        // HF `tokenizers` 0.23.2 on meta-models/Muse-Glimmer-1.5-30B's tokenizer.json,
+        // `encode(text, add_special_tokens=False)`, for PRE_TYPE_GOLDEN_STRINGS in order.
+        let golden: [&[u32]; PRE_TYPE_GOLDEN_STRINGS.len()] = [
+            &[
+                7235, 2127, 220, 31, 26, 13944, 3933, 220, 7235, 19596, 30054, 28,
+            ],
+            &[
+                127161, 5384, 10962, 35645, 1451, 19, 1109, 5749, 39721, 80984,
+            ],
+            &[
+                19873, 3817, 13, 52131, 4219, 586, 14287, 693, 21764, 16728, 1169, 169866, 194992,
+                6252, 6096, 17882, 693, 40832, 3824, 11853, 3207, 13188, 26,
+            ],
+            &[
+                125079, 38, 10404, 24, 157827, 58026, 24, 150284, 28484, 24, 97049, 24, 163480,
+            ],
+            &[
+                1255, 1085, 198, 1255, 1472, 201, 2946, 220, 1747, 21565, 197, 8275, 5799, 9287,
+            ],
+            &[
+                80484, 135703, 73601, 134, 129170, 231, 115748, 231, 81042, 148676, 45843, 114,
+                12817, 65906, 115, 12817, 65906, 113,
+            ],
+            &[
+                60, 178781, 26410, 77786, 2599, 17756, 4153, 22059, 220, 93884, 43685, 10343, 829,
+                88270, 161917, 18, 22,
+            ],
+            &[256, 10855, 15174, 341, 51110, 277],
+            &[
+                1349, 53389, 1181, 164301, 325, 7908, 262, 21043, 307, 34922, 91,
+            ],
+            &[
+                100, 319, 31360, 119008, 24, 220, 3763, 358, 364, 330, 100, 5853, 220, 580, 21,
+                367, 677, 392, 599, 10991, 630,
+            ],
+            &[394, 7530, 2694, 679, 13393, 4311, 22393, 347],
+            &[
+                487, 112, 10281, 243, 10281, 234, 10281, 234, 487, 128, 10281, 231, 10281, 226,
+                10281, 242, 10281, 230, 220, 27022, 31568, 42901, 149669, 4740,
+            ],
+            &[
+                169710, 38, 150844, 23194, 790, 106801, 24, 72554, 517, 151171, 38, 1078, 184631,
+                2307, 58025, 17812,
+            ],
+        ];
+        for (name, pre) in [
+            ("muse-glimmer-llama4-tokenizer.gguf", PreType::Gpt4o),
+            ("muse-glimmer-inkling2-tokenizer.gguf", PreType::Inkling2),
+        ] {
+            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("test-data")
+                .join(name);
+            if !path.exists() {
+                eprintln!("Skipping {name}: not present");
+                continue;
+            }
+            let file = GgufFile::open(&path).expect("open Muse Glimmer tokenizer GGUF");
+            let tok = Tokenizer::from_gguf(&file).expect("Tokenizer::from_gguf");
+            assert_eq!(tok.pre_type, Some(pre), "{name}");
+            assert_eq!(tok.vocab_size(), 202_048, "{name}");
+            assert_eq!(tok.prompt_bos(), Some(200_000), "{name}");
+            for (text, want) in PRE_TYPE_GOLDEN_STRINGS.iter().zip(golden) {
+                let got = tok.encode_no_special(text).expect("encode");
+                assert_eq!(got, want, "{name} on {text:?}");
+            }
+        }
     }
 
     #[test]

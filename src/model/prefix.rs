@@ -371,6 +371,12 @@ impl Model {
                 "KV cache export/import and pinned prefixes are not supported for Gemma 4 models yet"
             ));
         }
+        if self.muse.is_some() {
+            return Err(crate::reflex_err!(
+                UnsupportedArchitecture,
+                "KV cache export/import and pinned prefixes are not supported for muse-glimmer models yet"
+            ));
+        }
         if self.granite.is_some() {
             return Err(crate::reflex_err!(
                 UnsupportedArchitecture,

@@ -184,6 +184,8 @@ impl Model {
             Some("Gemma 4")
         } else if self.granite.is_some() {
             Some("Granite 4.0-H")
+        } else if self.muse.is_some() {
+            Some("Muse Glimmer")
         } else if self.attn_impl == AttnImpl::Legacy {
             Some("REFLEX_ATTN_KERNEL=legacy")
         } else if self.encoder.is_some() {
