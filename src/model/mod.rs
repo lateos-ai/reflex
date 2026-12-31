@@ -184,9 +184,19 @@ mod qwen2_tests;
 #[cfg(test)]
 mod rmsnorm_tests;
 #[cfg(test)]
+mod rope_freqs_tests;
+#[cfg(test)]
 mod rope_type_tests;
 #[cfg(test)]
 mod system1_tests;
+
+/// `rope_freqs.weight` on the device plus `rope_norm_ff_kernel`/
+/// `rope_norm_ff_batch_kernel` (`kernels_cuda/rope.cu`), see `Model::rope_ff`.
+struct RopeFreqFactors {
+    factors: Weight,
+    k: AotKernel,
+    batch_k: AotKernel,
+}
 
 /// Host-side logistic sigmoid, for `qwen35moe`'s per-token shared-expert
 /// gate (a single scalar per row -- see `Model::forward_hybrid_moe_ffn`).
@@ -223,6 +233,11 @@ pub struct Model {
     /// Batched-prefill variant of `rope_norm_k` (`rope_norm_batch_kernel`,
     /// `kernels_cuda/rope.cu`).
     rope_norm_batch_k: Option<AotKernel>,
+    /// A generic dense/MoE file's `rope_freqs.weight` (Llama 3.1+) and the
+    /// kernels that apply it; `None` for every other file. When set, every
+    /// [`RopeType::Norm`] rotation through `Self::rope_at`/`Self::rope_batch`
+    /// divides its frequencies by these factors.
+    rope_ff: Option<RopeFreqFactors>,
     silu_k: AotKernel,
     gemv_k: AotKernel,
     /// `gemv_k` for an f16 weight matrix (`gemv_f16_kernel`, same module).

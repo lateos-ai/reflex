@@ -265,3 +265,75 @@ extern "C" __global__ void rope_norm_yarn_batch_kernel(
         t[base_idx + 1] = x1 * sin_theta + x2 * cos_theta;
     }
 }
+
+// rope_norm_kernel with per-pair frequency divisors: theta_i is divided by
+// freq_factors[i] (rotary_dim/2 entries), ggml's rope_norm `freq_factors` case.
+// Llama 3.1+/3.2 GGUFs carry their "llama3" RoPE scaling this way, as a
+// `rope_freqs.weight` tensor rather than a rope.scaling.type key (see
+// config.rs's rope_freqs_check). Separate kernels, so the plain ones' code is
+// unchanged for every other model.
+extern "C" __global__ void rope_norm_ff_kernel(
+    float* __restrict__ t,
+    unsigned int position,
+    unsigned int num_heads,
+    unsigned int head_dim,
+    unsigned int rotary_dim,
+    float base,
+    const float* __restrict__ freq_factors
+) {
+    unsigned int half_rotary = rotary_dim / 2;
+    unsigned long long total_pairs = (unsigned long long)num_heads * half_rotary;
+    unsigned long long global_tid = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+
+    for (unsigned long long idx = global_tid; idx < total_pairs; idx += (unsigned long long)gridDim.x * blockDim.x) {
+        unsigned int i = idx % half_rotary;
+        unsigned int head = idx / half_rotary;
+
+        float exponent = (2.0f * (float)i) / (float)rotary_dim;
+        float theta = (float)position / powf(base, exponent) / freq_factors[i];
+        float cos_t = cosf(theta);
+        float sin_t = sinf(theta);
+
+        unsigned long long base_idx = (unsigned long long)head * head_dim + 2 * i;
+        float x1 = t[base_idx];
+        float x2 = t[base_idx + 1];
+
+        t[base_idx] = x1 * cos_t - x2 * sin_t;
+        t[base_idx + 1] = x1 * sin_t + x2 * cos_t;
+    }
+}
+
+// Batched-prefill variant of rope_norm_ff_kernel (rope_norm_batch_kernel's row layout).
+extern "C" __global__ void rope_norm_ff_batch_kernel(
+    float* __restrict__ t,
+    unsigned int start_pos,
+    unsigned int num_heads,
+    unsigned int head_dim,
+    unsigned int rotary_dim,
+    unsigned int rows,
+    float base,
+    const float* __restrict__ freq_factors
+) {
+    unsigned int half_rotary = rotary_dim / 2;
+    unsigned long long total_pairs = (unsigned long long)rows * num_heads * half_rotary;
+    unsigned long long global_tid = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+
+    for (unsigned long long idx = global_tid; idx < total_pairs; idx += (unsigned long long)gridDim.x * blockDim.x) {
+        unsigned int i = idx % half_rotary;
+        unsigned int head = (idx / half_rotary) % num_heads;
+        unsigned int row = idx / (half_rotary * (unsigned long long)num_heads);
+        unsigned int position = start_pos + row;
+
+        float exponent = (2.0f * (float)i) / (float)rotary_dim;
+        float theta = (float)position / powf(base, exponent) / freq_factors[i];
+        float cos_t = cosf(theta);
+        float sin_t = sinf(theta);
+
+        unsigned long long base_idx = ((unsigned long long)row * num_heads + head) * head_dim + 2 * i;
+        float x1 = t[base_idx];
+        float x2 = t[base_idx + 1];
+
+        t[base_idx] = x1 * cos_t - x2 * sin_t;
+        t[base_idx + 1] = x1 * sin_t + x2 * cos_t;
+    }
+}

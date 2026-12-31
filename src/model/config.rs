@@ -359,21 +359,58 @@ pub fn parse_model_config(
     )
     .unwrap_or(1e-5);
 
-    Ok((
-        LayerConfig {
-            hidden_size,
-            num_q_heads,
-            num_kv_heads,
-            head_dim,
-            rotary_dim,
-            ffn_hidden_size,
-            rope_base,
-            rmsnorm_eps,
-            rope_type: rope_type_for(architecture),
-        },
-        block_count,
-        moe,
-    ))
+    let cfg = LayerConfig {
+        hidden_size,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        rotary_dim,
+        ffn_hidden_size,
+        rope_base,
+        rmsnorm_eps,
+        rope_type: rope_type_for(architecture),
+    };
+    rope_freqs_check(file, architecture, &cfg)?;
+    Ok((cfg, block_count, moe))
+}
+
+/// Per-pair RoPE frequency divisors (llama.cpp's `LLM_TENSOR_ROPE_FREQS`, ggml's
+/// `freq_factors`): theta_i is divided by entry i.
+pub(super) const ROPE_FREQS: &str = "rope_freqs.weight";
+
+/// Whether a generic dense/MoE file carries [`ROPE_FREQS`], after checking this
+/// engine can apply it. Llama 3.1+/3.2 converters write their "llama3" RoPE
+/// scaling as this tensor and set no `rope.scaling.type`, so the scaling-type
+/// check in [`parse_model_config`] never sees it; ignoring the tensor runs
+/// unscaled frequencies (wrong output, no error). Only the consecutive-pair
+/// ([`RopeType::Norm`]) causal path applies it (`rope_norm_ff*_kernel`), so
+/// anything else is refused. Host-only.
+pub(super) fn rope_freqs_check(
+    file: &GgufFile,
+    architecture: &str,
+    cfg: &LayerConfig,
+) -> Result<bool, ReflexError> {
+    let Some(info) = file.tensor_info(ROPE_FREQS) else {
+        return Ok(false);
+    };
+    if cfg.rope_type != RopeType::Norm || is_encoder(file, architecture) {
+        return Err(crate::reflex_err!(
+            UnsupportedArchitecture,
+            "'{architecture}' file has {ROPE_FREQS} (per-dimension RoPE frequency factors), \
+             which this engine applies only to causal consecutive-pair RoPE models such as \
+             Llama 3.1+; running without it would give wrong output"
+        ));
+    }
+    if info.ggml_type != GgmlType::F32 || info.element_count() as usize != cfg.rotary_dim / 2 {
+        return Err(crate::reflex_err!(
+            Gguf,
+            "{ROPE_FREQS} is {:?} with {} entries; expected F32 with {} (rotary dims / 2)",
+            info.ggml_type,
+            info.element_count(),
+            cfg.rotary_dim / 2
+        ));
+    }
+    Ok(true)
 }
 
 /// Whether `file` describes an encoder: bidirectional attention

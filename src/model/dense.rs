@@ -236,6 +236,12 @@ impl Model {
         if encoder_yarn {
             rope_names.push("rope_norm_yarn_batch_kernel");
         }
+        // Validated by `parse_model_config` (`rope_freqs_check`). Kolibri-1 has
+        // its own config and never carries the tensor.
+        let has_rope_freqs = kolibri.is_none() && file.tensor_info(ROPE_FREQS).is_some();
+        if has_rope_freqs {
+            rope_names.extend(["rope_norm_ff_kernel", "rope_norm_ff_batch_kernel"]);
+        }
         let mut rope_fns = aot::load_kernel_module(
             &device,
             include_bytes!(env!("REFLEX_KERNEL_ROPE")),
@@ -267,6 +273,19 @@ impl Model {
                 Some(EncoderModel::load(&device, ec, yarn_k)?)
             }
             None => None,
+        };
+        let rope_ff_kernels = if has_rope_freqs {
+            let mut next = |name: &str| {
+                rope_fns
+                    .next()
+                    .ok_or_else(|| ReflexError::Other(format!("missing {name}")))
+            };
+            Some((
+                next("rope_norm_ff_kernel")?,
+                next("rope_norm_ff_batch_kernel")?,
+            ))
+        } else {
+            None
         };
         let silu_k = aot::load_kernel(
             &device,
@@ -657,6 +676,14 @@ impl Model {
         let token_embd_ms = t_embd.elapsed().as_secs_f64() * 1000.0;
 
         let output_norm = load_weight_kind("output_norm.weight", false)?;
+        let rope_ff = match rope_ff_kernels {
+            Some((k, batch_k)) => Some(RopeFreqFactors {
+                factors: load_weight_kind(ROPE_FREQS, false)?,
+                k,
+                batch_k,
+            }),
+            None => None,
+        };
 
         // Tied-embedding models have no separate `output.weight` tensor --
         // rather than eagerly re-uploading `token_embd`'s already-dequantized
@@ -724,6 +751,7 @@ impl Model {
             rope_batch_k,
             rope_norm_k: Some(rope_norm_k),
             rope_norm_batch_k: Some(rope_norm_batch_k),
+            rope_ff,
             silu_k,
             gemv_k,
             gemv_f16_k,
